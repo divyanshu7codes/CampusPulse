@@ -45,6 +45,10 @@ class UserOut(BaseModel):
     is_admin: bool
     college_id: int
     college: CollegeOut
+    email_verified: bool
+    email_verified_at: datetime | None = None
+    # Only filled by GET /api/auth/me; None means a verification email may be sent now.
+    verification_resend_available_at: datetime | None = None
 
 
 class TokenOut(BaseModel):
@@ -182,3 +186,17 @@ class ReadAllIn(BaseModel):
 
 class ReadAllOut(BaseModel):
     updated: int
+
+
+class VerificationSendOut(BaseModel):
+    sent: bool
+    already_verified: bool = False
+    resend_available_at: datetime | None = None
+
+
+class VerificationConfirmIn(BaseModel):
+    token: str = Field(max_length=256)
+
+
+class VerificationConfirmOut(BaseModel):
+    verified: bool

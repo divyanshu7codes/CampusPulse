@@ -17,7 +17,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from PIL import Image
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
@@ -52,6 +52,14 @@ def _alembic(url):
     return config
 
 
+def _mark_verified(session_factory, user_id):
+    """Test-only setup: campus features require a verified email (the real path is the emailed link)."""
+    from app.models import User
+    with session_factory() as db:
+        db.get(User, user_id).email_verified_at = datetime.now(timezone.utc)
+        db.commit()
+
+
 def _vector(seed: float) -> str:
     return "[" + ",".join(str(seed) for _ in range(512)) + "]"
 
@@ -76,7 +84,7 @@ def test_postgres_0006_backfill_constraints_and_data_preservation(pg_url):
     command.upgrade(config, "head")
     engine = create_engine(pg_url)
     with engine.begin() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261002_0007"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261003_0008"
         assert connection.execute(text("SELECT slug, membership_policy FROM colleges")).all() == [("default", "closed")]
         for table in ("users", "items", "claims"):
             assert connection.execute(text(f"SELECT COUNT(*) FROM {table} WHERE college_id IS NULL")).scalar_one() == 0
@@ -128,6 +136,7 @@ def test_postgres_vector_and_spatial_matching_is_college_scoped(pg_url):
             response = client.post("/api/auth/register", json={"name": name, "email": f"{name}@mail.example", "password": "safe-password-123",
                                                                 "college_id": ids[slug], "join_code": f"{slug.upper()}-CODE"})
             assert response.status_code == 201, response.text
+            _mark_verified(Session, response.json()["user"]["id"])
             return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
         stream = BytesIO(); Image.new("RGB", (24, 24), "silver").save(stream, format="PNG")
@@ -196,6 +205,7 @@ def test_postgres_notifications_flow_dedupe_and_isolation(pg_url):
             response = client.post("/api/auth/register", json={"name": name, "email": f"{name}@mail.example", "password": "safe-password-123",
                                                                 "college_id": ids[slug], "join_code": f"{slug.upper()}-CODE"})
             assert response.status_code == 201, response.text
+            _mark_verified(Session, response.json()["user"]["id"])
             return {"Authorization": f"Bearer {response.json()['access_token']}"}, response.json()["user"]
 
         def item(headers, status, **extra):
@@ -234,6 +244,74 @@ def test_postgres_notifications_flow_dedupe_and_isolation(pg_url):
                 db.commit()
             db.rollback()
             assert db.query(Notification).count() == 3  # MATCH_FOUND, CLAIM_SUBMITTED, CLAIM_APPROVED
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous
+        engine.dispose()
+
+
+def test_postgres_email_verification_partial_index_and_flow(pg_url):
+    command.upgrade(_alembic(pg_url), "head")
+    import re
+    from fastapi.testclient import TestClient
+    from app.db import get_db
+    from app.email import MEMORY_OUTBOX
+    from app.main import app
+    from app.models import College, EmailVerificationToken
+    from app.security import hash_join_code
+
+    engine = create_engine(pg_url)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    with Session() as db:
+        db.add_all([College(slug="alpha", name="Alpha", membership_policy="email_domain", allowed_email_domains=["alpha.example"],
+                            center_latitude=28.6, center_longitude=77.2),
+                    College(slug="beta", name="Beta", membership_policy="join_code", allowed_email_domains=[],
+                            join_code_hash=hash_join_code("BETA-CODE"), center_latitude=28.6, center_longitude=77.2)])
+        db.commit()
+        ids = {c.slug: c.id for c in db.query(College).all()}
+
+    def override():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    previous = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override
+    client = TestClient(app)
+    MEMORY_OUTBOX.clear()
+    try:
+        registered = client.post("/api/auth/register", json={"name": "Student", "email": "Student@ALPHA.example", "password": "safe-password-123",
+                                                              "college_id": ids["alpha"]})
+        assert registered.status_code == 201 and registered.json()["user"]["email_verified"] is False
+        headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+        user_id = registered.json()["user"]["id"]
+        assert client.get("/api/items", headers=headers).status_code == 403
+        assert client.post("/api/auth/verify-email/send", headers=headers).status_code == 429
+        token = re.search(r"#token=([A-Za-z0-9_-]+)", MEMORY_OUTBOX[-1].text).group(1)
+
+        with Session() as db:  # partial unique index: a second active token is rejected on PostgreSQL
+            now = datetime.now(timezone.utc)
+            db.add(EmailVerificationToken(user_id=user_id, college_id=ids["alpha"], email="student@alpha.example",
+                                          token_hash="f" * 64, created_at=now, expires_at=now))
+            with pytest.raises(IntegrityError):
+                db.commit()
+            db.rollback()
+            db.add(EmailVerificationToken(user_id=user_id, college_id=ids["beta"], email="student@alpha.example",
+                                          token_hash="e" * 64, created_at=now, expires_at=now, revoked_at=now))
+            with pytest.raises(IntegrityError):  # cross-college token row
+                db.commit()
+            db.rollback()
+            stored = db.scalar(select(EmailVerificationToken.token_hash).where(EmailVerificationToken.user_id == user_id))
+            assert token not in stored
+
+        assert client.post("/api/auth/verify-email/confirm", json={"token": token}).json() == {"verified": True}
+        assert client.post("/api/auth/verify-email/confirm", json={"token": token}).status_code == 400
+        assert client.get("/api/auth/me", headers=headers).json()["email_verified"] is True
+        assert client.get("/api/items", headers=headers).status_code == 200
     finally:
         if previous is None:
             app.dependency_overrides.pop(get_db, None)

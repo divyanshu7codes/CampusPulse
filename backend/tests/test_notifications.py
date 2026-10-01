@@ -81,10 +81,10 @@ def member(name, college="alpha", admin=False):
     response = client.post("/api/auth/register", json=body)
     assert response.status_code == 201, response.text
     user = response.json()["user"]
-    if admin:
-        with Session() as db:
-            db.get(User, user["id"]).is_admin = True
-            db.commit()
+    with Session() as db:  # test-only setup: verified member (the real path is the emailed link)
+        db.get(User, user["id"]).email_verified_at = datetime.now(timezone.utc)
+        db.get(User, user["id"]).is_admin = admin
+        db.commit()
     return response.json()["access_token"], user
 
 

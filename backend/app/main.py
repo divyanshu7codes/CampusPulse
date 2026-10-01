@@ -2,7 +2,7 @@ from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timezone
 
-from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
@@ -18,11 +18,13 @@ from app.matching import matches_for
 from app.models import Claim, ClaimStatus, College, Item, ItemStatus, MembershipPolicy, User
 from app.schemas import (ClaimCreate, ClaimOut, ClaimQuestionOut, ClaimReceipt, ClaimReview, CollegePublic, CollegeStats,
                          DashboardOut, ItemCreate, ItemOut, LoginIn, MatchOut, NotificationOut, ReadAllIn, ReadAllOut,
-                         RegisterIn, TokenOut, UnreadCountOut, UserOut)
-from app import notifications
+                         RegisterIn, TokenOut, UnreadCountOut, UserOut, VerificationConfirmIn, VerificationConfirmOut,
+                         VerificationSendOut)
+from app import notifications, verification
 from app.security import create_token, hash_password, hash_verification_answer, verify_password, verify_verification_answer
 from app.tenancy import (CODE_POLICIES, DOMAIN_POLICIES, claims_in_college, college_admin, current_member, ensure_same_college,
-                         get_claim_for_user, get_item_for_user, items_in_college, membership_allowed, registration_open)
+                         get_claim_for_user, get_item_for_user, items_in_college, membership_allowed, registration_open,
+                         verified_member)
 
 Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="Campus Lost & Found AI", version="1.0.0", description="Campus item recovery with explainable multimodal matching.")
@@ -62,7 +64,7 @@ def list_colleges(db: Session = Depends(get_db)):
 
 
 @app.post("/api/auth/register", response_model=TokenOut, status_code=201)
-def register(payload: RegisterIn, db: Session = Depends(get_db)):
+def register(payload: RegisterIn, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     email = payload.email.lower()
     college = db.get(College, payload.college_id)
     if not college or not registration_open(college):
@@ -76,11 +78,15 @@ def register(payload: RegisterIn, db: Session = Depends(get_db)):
                 is_admin=bool(settings.admin_email and email == settings.admin_email.lower()))
     db.add(user)
     try:
+        db.flush()
+        token = verification.issue_token(db, user)  # first link; committed with the account
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, "An account with this email already exists")
     db.refresh(user)
+    # Delivery runs after the commit; a failed send never undoes the registration.
+    background_tasks.add_task(verification.deliver_verification_email, db, user.id, token)
     return {"access_token": create_token(user.id), "user": user}
 
 
@@ -95,12 +101,43 @@ def login(payload: LoginIn, db: Session = Depends(get_db)):
 
 
 @app.get("/api/auth/me", response_model=UserOut)
-def me(user: User = Depends(current_member)):
-    return user
+def me(db: Session = Depends(get_db), user: User = Depends(current_member)):
+    """Available to unverified members so the app can show verification state."""
+    return {**UserOut.model_validate(user).model_dump(), **verification.status(db, user)}
+
+
+@app.post("/api/auth/verify-email/send", response_model=VerificationSendOut, status_code=202)
+def send_verification_email(background_tasks: BackgroundTasks, db: Session = Depends(get_db),
+                            user: User = Depends(current_member)):
+    if user.email_verified_at is not None:
+        return JSONResponse(status_code=200, content={"sent": False, "already_verified": True, "resend_available_at": None})
+    try:
+        token = verification.issue_token(db, user)
+        db.commit()
+    except verification.RateLimited as limited:
+        db.rollback()
+        return JSONResponse(status_code=429, headers={"Retry-After": str(limited.retry_after_seconds)}, content={
+            "detail": "Please wait before requesting another verification email",
+            "resend_available_at": limited.available_at.isoformat()})
+    except IntegrityError:  # a concurrent send won the race for the single active token
+        db.rollback()
+        return JSONResponse(status_code=429, headers={"Retry-After": str(settings.verification_resend_seconds)},
+                            content={"detail": "Please wait before requesting another verification email"})
+    available_at = verification.resend_available_at(db, user)
+    background_tasks.add_task(verification.deliver_verification_email, db, user.id, token)
+    return {"sent": True, "resend_available_at": available_at}
+
+
+@app.post("/api/auth/verify-email/confirm", response_model=VerificationConfirmOut)
+def confirm_verification_email(payload: VerificationConfirmIn, db: Session = Depends(get_db)):
+    """Public: the token is the credential. Returns no account data and does not sign anyone in."""
+    if not verification.confirm_token(db, payload.token):
+        raise HTTPException(400, verification.INVALID_LINK)
+    return {"verified": True}
 
 
 @app.get("/api/items", response_model=list[ItemOut])
-def list_items(status: str | None = None, category: str | None = None, db: Session = Depends(get_db), user: User = Depends(current_member)):
+def list_items(status: str | None = None, category: str | None = None, db: Session = Depends(get_db), user: User = Depends(verified_member)):
     query = items_in_college(user).order_by(Item.created_at.desc())
     if status:
         if status not in ItemStatus.__members__: raise HTTPException(422, "status must be lost, found, or resolved")
@@ -110,12 +147,12 @@ def list_items(status: str | None = None, category: str | None = None, db: Sessi
 
 
 @app.get("/api/items/{item_id}", response_model=ItemOut)
-def get_item(item_id: int, db: Session = Depends(get_db), user: User = Depends(current_member)):
+def get_item(item_id: int, db: Session = Depends(get_db), user: User = Depends(verified_member)):
     return get_item_for_user(db, item_id, user)
 
 
 @app.get("/api/stats", response_model=CollegeStats)
-def college_stats(db: Session = Depends(get_db), user: User = Depends(current_member)):
+def college_stats(db: Session = Depends(get_db), user: User = Depends(verified_member)):
     def count(*conditions):
         return db.scalar(select(func.count(Item.id)).where(Item.college_id == user.college_id, *conditions)) or 0
     return {"reports": count(), "open_lost": count(Item.status == ItemStatus.lost),
@@ -123,7 +160,7 @@ def college_stats(db: Session = Depends(get_db), user: User = Depends(current_me
 
 
 @app.post("/api/items", response_model=ItemOut, status_code=201)
-def create_item(payload: ItemCreate, db: Session = Depends(get_db), user: User = Depends(current_member)):
+def create_item(payload: ItemCreate, db: Session = Depends(get_db), user: User = Depends(verified_member)):
     if payload.status not in ("lost", "found"): raise HTTPException(422, "status must be lost or found")
     answer = payload.verification_answer.get_secret_value() if payload.verification_answer else None
     item_data = payload.model_dump(exclude={"status", "verification_question", "verification_answer"})
@@ -152,7 +189,7 @@ def create_item(payload: ItemCreate, db: Session = Depends(get_db), user: User =
 
 
 @app.post("/api/items/{item_id}/image", response_model=ItemOut)
-async def upload_image(item_id: int, image: UploadFile = File(...), db: Session = Depends(get_db), user: User = Depends(current_member)):
+async def upload_image(item_id: int, image: UploadFile = File(...), db: Session = Depends(get_db), user: User = Depends(verified_member)):
     item = get_item_for_user(db, item_id, user)
     if item.owner_id != user.id and not user.is_admin: raise HTTPException(403, "Only the report owner can add its photo")
     if image.content_type not in {"image/jpeg", "image/png", "image/webp"}: raise HTTPException(415, "Upload a JPG, PNG, or WebP image")
@@ -186,7 +223,7 @@ async def upload_image(item_id: int, image: UploadFile = File(...), db: Session 
 
 
 @app.get("/api/items/{item_id}/matches", response_model=list[MatchOut])
-def get_matches(item_id: int, db: Session = Depends(get_db), user: User = Depends(current_member)):
+def get_matches(item_id: int, db: Session = Depends(get_db), user: User = Depends(verified_member)):
     item = get_item_for_user(db, item_id, user)
     matches = matches_for(db, item)
     # Final defensive check: drop anything that is not in the requesting user's college.
@@ -195,7 +232,7 @@ def get_matches(item_id: int, db: Session = Depends(get_db), user: User = Depend
 
 
 @app.get("/api/items/{item_id}/claim-question", response_model=ClaimQuestionOut)
-def get_claim_question(item_id: int, db: Session = Depends(get_db), user: User = Depends(current_member)):
+def get_claim_question(item_id: int, db: Session = Depends(get_db), user: User = Depends(verified_member)):
     item = get_item_for_user(db, item_id, user)
     if item.status != ItemStatus.found: raise HTTPException(409, "This report is not open for claims")
     if item.owner_id == user.id: raise HTTPException(403, "You cannot claim your own report")
@@ -203,7 +240,7 @@ def get_claim_question(item_id: int, db: Session = Depends(get_db), user: User =
 
 
 @app.post("/api/items/{item_id}/claims", response_model=ClaimReceipt, status_code=201)
-def create_claim(item_id: int, payload: ClaimCreate, db: Session = Depends(get_db), user: User = Depends(current_member)):
+def create_claim(item_id: int, payload: ClaimCreate, db: Session = Depends(get_db), user: User = Depends(verified_member)):
     # Lock the found item before checking claims so concurrent submissions serialize on PostgreSQL.
     item = get_item_for_user(db, item_id, user, for_update=True)
     if item.owner_id == user.id: raise HTTPException(409, "You cannot claim your own report")
@@ -244,7 +281,7 @@ def create_claim(item_id: int, payload: ClaimCreate, db: Session = Depends(get_d
 
 
 @app.get("/api/claims", response_model=list[ClaimOut])
-def list_claims(db: Session = Depends(get_db), user: User = Depends(current_member)):
+def list_claims(db: Session = Depends(get_db), user: User = Depends(verified_member)):
     query = claims_in_college(user).join(Claim.item).where(Item.college_id == user.college_id).order_by(Claim.created_at.desc())
     if not user.is_admin:
         query = query.where((Claim.claimant_id == user.id) | (Item.owner_id == user.id))
@@ -264,7 +301,7 @@ def list_claims(db: Session = Depends(get_db), user: User = Depends(current_memb
 
 
 @app.patch("/api/claims/{claim_id}", response_model=ClaimOut)
-def review_claim(claim_id: int, payload: ClaimReview, db: Session = Depends(get_db), user: User = Depends(current_member)):
+def review_claim(claim_id: int, payload: ClaimReview, db: Session = Depends(get_db), user: User = Depends(verified_member)):
     claim_ref = get_claim_for_user(db, claim_id, user)
     item = get_item_for_user(db, claim_ref.item_id, user, for_update=True)
     if item.owner_id != user.id and not user.is_admin: raise HTTPException(403, "Only the item owner or an admin can review this claim")
@@ -311,21 +348,21 @@ def dashboard(db: Session = Depends(get_db), admin: User = Depends(college_admin
 
 @app.get("/api/notifications", response_model=list[NotificationOut])
 def list_notifications(unread_only: bool = False, limit: int = Query(30, ge=1), before_id: int | None = Query(None, ge=1),
-                       db: Session = Depends(get_db), user: User = Depends(current_member)):
+                       db: Session = Depends(get_db), user: User = Depends(verified_member)):
     return notifications.list_notifications(db, user, unread_only=unread_only, limit=limit, before_id=before_id)
 
 
 @app.get("/api/notifications/unread-count", response_model=UnreadCountOut)
-def notification_unread_count(db: Session = Depends(get_db), user: User = Depends(current_member)):
+def notification_unread_count(db: Session = Depends(get_db), user: User = Depends(verified_member)):
     return {"count": notifications.unread_count(db, user)}
 
 
 @app.patch("/api/notifications/{notification_id}/read", response_model=NotificationOut)
-def mark_notification_read(notification_id: int, db: Session = Depends(get_db), user: User = Depends(current_member)):
+def mark_notification_read(notification_id: int, db: Session = Depends(get_db), user: User = Depends(verified_member)):
     return notifications.mark_read(db, user, notification_id)
 
 
 @app.post("/api/notifications/read-all", response_model=ReadAllOut)
 def mark_all_notifications_read(payload: ReadAllIn = Body(default_factory=ReadAllIn), db: Session = Depends(get_db),
-                                user: User = Depends(current_member)):
+                                user: User = Depends(verified_member)):
     return {"updated": notifications.mark_all_read(db, user, payload.up_to_id)}

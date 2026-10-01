@@ -72,6 +72,9 @@
 .pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: var(--r-pill); font-size: var(--text-xs); font-weight: 600; white-space: nowrap; }
 .pill-neutral { background: var(--sage-100); color: var(--ink-700); }
 .pill-brand { background: var(--forest-700); color: #fff; }
+.pill-unverified { background: var(--warning-100); color: var(--warning-700); text-decoration: none; }
+.pill-unverified:hover { filter: brightness(0.97); }
+.menu-verified { display: inline-flex; align-items: center; gap: 5px; color: var(--found-700) !important; font-weight: 600; }
 .pill-claim-pending { background: var(--warning-100); color: var(--warning-700); }
 .pill-claim-approved { background: var(--found-100); color: var(--found-700); }
 .pill-claim-rejected { background: var(--resolved-100); color: var(--resolved-700); }

@@ -2,7 +2,14 @@ import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, 
 import { api, ClaimRecord, College, Item } from '../api'
 import { CAMPUS_CENTER } from '../lib/items'
 
-export type User = { id: number; name: string; email: string; is_admin: boolean; college_id: number; college: College }
+export type User = {
+  id: number; name: string; email: string; is_admin: boolean; college_id: number; college: College
+  /** Set by the server once the emailed link is confirmed. Unverified members can only verify. */
+  email_verified: boolean
+  email_verified_at: string | null
+  /** When the next verification email may be sent (server-driven countdown); null = now. */
+  verification_resend_available_at: string | null
+}
 
 export type Dashboard = {
   college: College
@@ -90,14 +97,28 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
   const refreshUnread = useCallback(() => checkUnread(false), [checkUnread])
 
-  // Reports are college-scoped and members-only: guests never request them.
-  // With a token: items first, then the signed-in data. Failures of the
-  // signed-in part are logged, not surfaced, and the token is never cleared automatically.
+  // Reports are college-scoped and only for verified members: guests and unverified
+  // members never request them. /me comes first so the app knows which case applies.
+  // Failures of the signed-in part are logged, not surfaced, and the token is never cleared automatically.
   const refresh = useCallback(async () => {
+    const clearCampusData = () => {
+      setItems([]); setClaims([]); setDashboard(null); setUnreadCount(0); lastUnread.current = null
+      setItemsError(''); setItemsLoading(false)
+    }
     if (!localStorage.getItem('token')) {
-      setItems([])
-      setItemsError('')
-      setItemsLoading(false)
+      clearCampusData()
+      setSessionLoading(false)
+      return
+    }
+    let me: User | null = null
+    try {
+      me = await api.request<User>('/api/auth/me')
+      setUser(me)
+    } catch (e) {
+      console.warn(e)
+    }
+    if (me && !me.email_verified) {
+      clearCampusData()
       setSessionLoading(false)
       return
     }
@@ -110,23 +131,23 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     } finally {
       setItemsLoading(false)
     }
-    try {
-      const me = await api.request<User>('/api/auth/me')
-      setUser(me)
-      setClaims(await api.claims())
-      if (me.is_admin) setDashboard(await api.dashboard())
-      await checkUnread(false)
-    } catch (e) {
-      console.warn(e)
+    if (me) {
+      try {
+        setClaims(await api.claims())
+        if (me.is_admin) setDashboard(await api.dashboard())
+        await checkUnread(false)
+      } catch (e) {
+        console.warn(e)
+      }
     }
     setSessionLoading(false)
   }, [checkUnread])
 
   useEffect(() => { refresh() }, [refresh])
 
-  // Poll the unread count only while signed in and only while the tab is visible.
+  // Poll the unread count only for verified members, and only while the tab is visible.
   useEffect(() => {
-    if (!user) return
+    if (!user?.email_verified) return
     const tick = () => { if (document.visibilityState === 'visible') checkUnread(true) }
     const timer = window.setInterval(tick, UNREAD_POLL_MS)
     document.addEventListener('visibilitychange', tick)
@@ -134,7 +155,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', tick)
     }
-  }, [user?.id, checkUnread])
+  }, [user?.id, user?.email_verified, checkUnread])
 
   const completeSignIn = useCallback(async (accessToken: string) => {
     localStorage.setItem('token', accessToken)

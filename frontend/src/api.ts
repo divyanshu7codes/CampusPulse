@@ -54,5 +54,9 @@ export const api = {
   },
   unreadCount: () => request<{count:number}>('/api/notifications/unread-count'),
   markNotificationRead: (id:number) => request<Notification>(`/api/notifications/${id}/read`,{method:'PATCH'}),
+  /** Emails a new verification link (rate limited by the server; errors carry its message). */
+  sendVerification: () => request<{sent:boolean; already_verified?:boolean; resend_available_at:string|null}>('/api/auth/verify-email/send',{method:'POST'}),
+  /** The token comes only from the link's #fragment and is sent once, in the request body. */
+  confirmVerification: (token:string) => request<{verified:boolean}>('/api/auth/verify-email/confirm',{method:'POST',body:JSON.stringify({token})}),
   markAllNotificationsRead: (up_to_id?:number) => request<{updated:number}>('/api/notifications/read-all',{method:'POST',body:JSON.stringify(up_to_id ? {up_to_id} : {})}),
 }

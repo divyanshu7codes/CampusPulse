@@ -75,10 +75,11 @@ def _validate_policy(college: College) -> None:
 def _describe(db, college: College) -> str:
     members = db.scalar(select(func.count(User.id)).where(User.college_id == college.id)) or 0
     admins = db.scalar(select(func.count(User.id)).where(User.college_id == college.id, User.is_admin.is_(True))) or 0
+    verified = db.scalar(select(func.count(User.id)).where(User.college_id == college.id, User.email_verified_at.is_not(None))) or 0
     return (f"[{college.id}] {college.slug}  \"{college.name}\"  policy={college.membership_policy}  "
             f"domains={','.join(college.allowed_email_domains or []) or '-'}  join_code={'set' if college.join_code_hash else 'none'}  "
             f"center=({college.center_latitude}, {college.center_longitude})  active={college.is_active}  "
-            f"registration={'open' if registration_open(college) else 'closed'}  members={members}  admins={admins}")
+            f"registration={'open' if registration_open(college) else 'closed'}  members={members}  verified={verified}  admins={admins}")
 
 
 def _college_by_slug(db, slug: str) -> College:
@@ -163,13 +164,16 @@ def admins_list(db, args) -> None:
     if not rows:
         print("No admins.")
     for user in rows:
-        print(f"{user.email}  college={user.college.slug}  (id {user.id})")
+        print(f"{user.email}  college={user.college.slug}  email={'verified' if user.email_verified_at else 'UNVERIFIED'}  (id {user.id})")
 
 
 def _set_admin(db, email: str, value: bool) -> None:
     user = db.scalar(select(User).where(User.email == email.strip().lower()))
     if not user:
         raise CliError(f"No account with email {email!r}; the person must register first")
+    if value and user.email_verified_at is None:
+        # There is deliberately no command that marks an email verified.
+        raise CliError(f"{user.email} has not verified their college email; admins must verify before they can be granted")
     user.is_admin = value
     db.commit()
     verb = "is now an admin of" if value else "is no longer an admin of"

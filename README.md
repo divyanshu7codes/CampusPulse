@@ -86,6 +86,7 @@ Apply the current schema from `backend/` with `alembic upgrade head`. To inspect
 5. `20260929_0005`: records embedding-provider identities; old image provenance is read from metadata, and unverified legacy text vectors use lexical text matching.
 6. `20261001_0006`: multi-college tenancy. Creates `colleges` and adds `college_id` to users, items and claims. If data already exists it creates one placeholder college (`default`, "Default College", registration **closed**, centred on the configured campus coordinates) and backfills every row into it, then makes `college_id` required and adds foreign keys, same-college composite keys and indexes. A fresh database gets no college. Downgrade refuses to run while more than one college exists, because removing `college_id` would merge tenants.
 7. `20261002_0007`: server-backed notifications. Adds a `notifications` table (same-college composite foreign keys to recipient, item and claim; `UNIQUE(recipient_user_id, dedupe_key)`; read-state indexes) and `UNIQUE(id, college_id)` on claims. Additions only; no rows are rewritten and nothing is backfilled.
+8. `20261003_0008`: college email verification. Adds nullable `users.email_verified_at` and an `email_verification_tokens` table (SHA-256 token hashes only, same-college composite foreign key, unique hash, `(user_id, created_at)` index and a partial unique index allowing one active token per user). Additions only: **no existing user is marked verified**, because no stored data proves email ownership.
 
 Vector columns are nullable to preserve existing reports. SQLite stores vectors as JSON and uses a text placeholder for `location`; spatial SQL runs only on PostgreSQL. PostgreSQL migrations and PostGIS operations must be exercised against a real server before deployment.
 
@@ -123,6 +124,21 @@ python -m app.cli admins revoke <email>
 python -m app.cli admins list [--college <slug>]
 ```
 
+## College email verification
+
+Every account must prove it owns its email address before using CampusPulse, in every college. Domain or join-code rules still decide **membership**; verification is an extra **ownership** check.
+
+- Registration creates the account (signed in, but unverified) and emails a verification link. The account can only use `GET /api/auth/me` and the resend endpoint until it is verified; every campus endpoint (reports, photos, matches, claims, notifications, stats, dashboard) returns `403`. The server enforces this; the web app's redirect to `/verify-email` is only for convenience.
+- Links look like `FRONTEND_URL/verify-email#token=…`. The token is in the URL fragment, so it never reaches a server or its logs. The page removes it from the address bar and only sends it after the person presses **Verify my email**, so mail scanners that open links cannot use it up.
+- Tokens are `secrets.token_urlsafe(32)` (256 bits); only SHA-256(token) is stored. Each link works once, expires after **24 hours**, and requesting a new link revokes the previous one. Invalid, expired, used and revoked links all get the same `400 "This link is invalid or has expired"`. Confirming returns no account data and signs nobody in.
+- Resend limits (per user, counted from the token history, no Redis): at least **60 seconds** between emails, at most **5 per hour** and **10 per day**; over a limit the API returns `429` with `Retry-After`, and `/api/auth/me` reports `verification_resend_available_at` for the countdown.
+- Admins must be verified: the dashboard requires a verified admin, and `python -m app.cli admins grant` refuses unverified accounts. There is no command or endpoint that marks an email verified without the emailed link.
+- Existing accounts created before this feature start unverified. Accounts whose address is not on the college's domain (for example older personal addresses) cannot verify until an email-change feature exists; their existing reports and claims stay as they are.
+
+**Email delivery** (`EMAIL_BACKEND`): `console` (default; prints the email, including the link, to the API's output — local development only), `smtp` (real delivery with Python's standard `smtplib`; works with any provider that offers SMTP), or `memory` (tests). Emails are sent after the database commit; a failed send never fails registration and is logged without the token, link or credentials.
+
+To deliver real email with Docker Compose, add these to your own `.env` (they are not set for you): `EMAIL_BACKEND=smtp`, `EMAIL_FROM` (a sender address your provider allows), `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_SECURITY` (`starttls` on 587 or `ssl` on 465) and `FRONTEND_URL` (the address people open in their browser). Then rebuild/restart the API. See `.env.example`.
+
 ## Notifications
 
 Notifications are created only by the server (`backend/app/notifications.py`), stored per recipient, and scoped to the recipient's college:
@@ -140,7 +156,8 @@ Each (recipient, dedupe key) can exist only once, so retries and repeated match 
 ## API overview
 
 - `GET /api/colleges` (public: colleges open for sign-up, with domain hints; never join-code hashes)
-- `POST /api/auth/register` (requires `college_id`, plus `join_code` when the policy needs it), `POST /api/auth/login`, `GET /api/auth/me` (includes the user's college and map centre)
+- `POST /api/auth/register` (requires `college_id`, plus `join_code` when the policy needs it; sends the first verification link), `POST /api/auth/login`, `GET /api/auth/me` (includes the user's college, map centre and `email_verified`, `email_verified_at`, `verification_resend_available_at`)
+- `POST /api/auth/verify-email/send` (signed in, unverified allowed; `202`, or `429` + `Retry-After`), `POST /api/auth/verify-email/confirm` (public; body `{"token": "…"}`)
 - `GET /api/items`, `GET /api/items/{id}`, `POST /api/items`, `POST /api/items/{id}/image` (members only, college-scoped)
 - `GET /api/items/{id}/matches`, `GET /api/stats` (members only, college-scoped)
 - `GET /api/items/{id}/claim-question`, `POST /api/items/{id}/claims`
@@ -157,8 +174,8 @@ No demo account or personal-looking seed data is inserted automatically. First c
 ### Automated checks
 
 - Python compilation (`compileall`): passed.
-- Backend test suite: **89 passed** (including 27 two-college isolation tests, 23 notification tests and 14 migration tests); the 3 PostgreSQL tests skip unless `TEST_POSTGRES_ADMIN_URL` is set.
-- PostgreSQL/PostGIS/pgvector tests (`tests/test_postgres_tenancy.py`, run inside the Compose network): **3 passed**, including notifications on PostgreSQL. They create and drop their own `campuspulse_test_*` database.
+- Backend test suite: **119 passed** (including 27 two-college isolation tests, 23 notification tests, 28 email-verification tests and 16 migration tests); the 4 PostgreSQL tests skip unless `TEST_POSTGRES_ADMIN_URL` is set.
+- PostgreSQL/PostGIS/pgvector tests (`tests/test_postgres_tenancy.py`, run inside the Compose network): **4 passed**, including notifications and email verification on PostgreSQL. They create and drop their own `campuspulse_test_*` database.
 - Matching tests: **6 passed**.
 - TypeScript check (`npm exec -- tsc --noEmit`): passed.
 - Docker Compose configuration validation: passed.
@@ -187,7 +204,7 @@ This verification describes a college/resume MVP and does not certify the applic
 - Matching weights are initial heuristics and need evaluation with labeled, campus-specific examples.
 - Offline image features are lightweight similarity signals and do not recognize item semantics like a trained image model.
 - Campus coordinates in the form are examples; map-based location selection/geocoding is not included.
-- College membership is checked by email domain and/or join code only. Email ownership is not verified yet, so a domain-only policy trusts the address the person types. Join codes have no rate limiting beyond slow hashing.
+- Email ownership is verified by link, but there is no email-change flow, no cleanup of unverified accounts that claim someone else's address, and no OTP alternative. Join codes have no rate limiting beyond slow hashing, and registration still reports when an email is already registered.
 - Uploaded photos are served from `/uploads` by unguessable file names without an authentication check, so a leaked photo URL can be opened by anyone.
 - Moving a user (and their reports and claims) to another college is not supported by the CLI.
 - Notifications arrive by polling (about once a minute while the tab is visible), not push. There is no email delivery and no retention/cleanup job yet.

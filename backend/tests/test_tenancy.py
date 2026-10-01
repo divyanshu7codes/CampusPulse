@@ -92,7 +92,15 @@ def member(name, college):
     else:
         response = signup(name, f"{name.lower()}@mail.example", 2, BETA_CODE)
     assert response.status_code == 201, response.text
+    mark_verified(response.json()["user"]["id"])
     return response.json()["access_token"], response.json()["user"]
+
+
+def mark_verified(user_id):
+    """Test-only setup: campus features require a verified email (the real path is the emailed link)."""
+    with Session() as db:
+        db.get(User, user_id).email_verified_at = datetime.now(timezone.utc)
+        db.commit()
 
 
 def make_admin(user_id):

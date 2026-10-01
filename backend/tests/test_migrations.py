@@ -113,7 +113,7 @@ def test_fresh_database_upgrade_to_head_creates_application_tables(tmp_path, mon
     with engine.connect() as connection:
         table_names = set(inspect(connection).get_table_names())
         assert {"users", "items", "claims", "match_feedback"}.issubset(table_names)
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261002_0007"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261003_0008"
         item_columns = {column["name"] for column in inspect(connection).get_columns("items")}
         assert {"text_embedding", "location", "image_embedding_provider", "text_embedding_provider"}.issubset(item_columns)
     engine.dispose()
@@ -321,7 +321,7 @@ def test_0007_adds_notifications_without_touching_or_backfilling_data(tmp_path, 
                   for table in ("colleges", "users", "items", "claims")}
     engine.dispose()
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261002_0007")  # this revision only; later revisions have their own tests
     engine = create_engine(database_url)
     with engine.connect() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261002_0007"
@@ -362,4 +362,68 @@ def test_0007_downgrade_and_reapply(tmp_path, monkeypatch):
     engine = create_engine(database_url)
     with engine.connect() as connection:
         assert "notifications" in inspect(connection).get_table_names()
+    engine.dispose()
+
+
+def test_0008_adds_verification_without_verifying_anyone(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'verification.db').as_posix()}"
+    config = _config(database_url, monkeypatch)
+    command.upgrade(config, "20260929_0005")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        _seed_0005(connection)
+    engine.dispose()
+    command.upgrade(config, "20261002_0007")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        before = {table: connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all()
+                  for table in ("colleges", "users", "items", "claims", "notifications")}
+    engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261003_0008"
+        assert connection.execute(text("SELECT COUNT(*) FROM users WHERE email_verified_at IS NOT NULL")).scalar_one() == 0
+        for table, rows in before.items():
+            after = connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all()
+            assert [{k: v for k, v in row.items() if k != "email_verified_at"} for row in after] == [dict(r) for r in rows]
+        assert connection.execute(text("SELECT COUNT(*) FROM email_verification_tokens")).scalar_one() == 0
+        fks = {fk["name"] for fk in inspect(connection).get_foreign_keys("email_verification_tokens")}
+        assert "fk_email_verification_tokens_user_same_college" in fks
+        indexes = {ix["name"]: ix for ix in inspect(connection).get_indexes("email_verification_tokens")}
+        assert "ix_email_verification_tokens_user_created" in indexes and indexes["uq_email_verification_tokens_one_active"]["unique"]
+        # The partial unique index allows history rows but only one active token per user.
+        insert = ("INSERT INTO email_verification_tokens (user_id, college_id, email, token_hash, created_at, expires_at, used_at, revoked_at) "
+                  "VALUES (1, 1, 'owner@example.test', :h, '2025-01-01', '2025-01-02', :used, :revoked)")
+        connection.execute(text(insert), {"h": "a" * 64, "used": None, "revoked": "2025-01-01"})
+        connection.execute(text(insert), {"h": "b" * 64, "used": "2025-01-01", "revoked": None})
+        connection.execute(text(insert), {"h": "c" * 64, "used": None, "revoked": None})
+        with pytest.raises(Exception):
+            with connection.begin_nested():
+                connection.execute(text(insert), {"h": "d" * 64, "used": None, "revoked": None})
+    engine.dispose()
+
+
+def test_0008_downgrade_and_reapply(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'verification-roundtrip.db').as_posix()}"
+    config = _config(database_url, monkeypatch)
+    command.upgrade(config, "20260929_0005")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        _seed_0005(connection)
+    engine.dispose()
+    command.upgrade(config, "head")
+    command.downgrade(config, "20261002_0007")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert "email_verification_tokens" not in inspect(connection).get_table_names()
+        assert "email_verified_at" not in {c["name"] for c in inspect(connection).get_columns("users")}
+        assert connection.execute(text("SELECT COUNT(*) FROM users")).scalar_one() == 2
+    engine.dispose()
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert "email_verification_tokens" in inspect(connection).get_table_names()
+        assert connection.execute(text("SELECT COUNT(*) FROM users WHERE email_verified_at IS NOT NULL")).scalar_one() == 0
     engine.dispose()

@@ -3,7 +3,7 @@ from enum import Enum
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (Boolean, CheckConstraint, DateTime, Enum as SqlEnum, Float, ForeignKey, ForeignKeyConstraint, Index,
-                        Integer, JSON, String, Text, UniqueConstraint)
+                        Integer, JSON, String, Text, UniqueConstraint, text)
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.types import UserDefinedType
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -89,7 +89,13 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255))
     is_admin: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    # Set only by app.verification after a valid emailed link is confirmed. NULL = unverified.
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     college = relationship("College", foreign_keys=[college_id], lazy="joined")
+
+    @property
+    def email_verified(self) -> bool:
+        return self.email_verified_at is not None
 
 
 class Item(Base):
@@ -194,3 +200,30 @@ class Notification(Base):
     is_read: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+ACTIVE_TOKEN_CONDITION = "used_at IS NULL AND revoked_at IS NULL"
+
+
+class EmailVerificationToken(Base):
+    """One emailed verification link. Only SHA-256(token) is stored; rows double as resend history."""
+    __tablename__ = "email_verification_tokens"
+    __table_args__ = (
+        ForeignKeyConstraint(["user_id", "college_id"], ["users.id", "users.college_id"],
+                             name="fk_email_verification_tokens_user_same_college"),
+        UniqueConstraint("token_hash", name="uq_email_verification_tokens_token_hash"),
+        Index("ix_email_verification_tokens_user_created", "user_id", "created_at"),
+        # At most one usable (unused, unrevoked) link per user.
+        Index("uq_email_verification_tokens_one_active", "user_id", unique=True,
+              postgresql_where=text(ACTIVE_TOKEN_CONDITION), sqlite_where=text(ACTIVE_TOKEN_CONDITION)),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer)
+    college_id: Mapped[int] = mapped_column(Integer)
+    email: Mapped[str] = mapped_column(String(255))
+    token_hash: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

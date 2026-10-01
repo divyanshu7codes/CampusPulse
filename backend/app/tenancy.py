@@ -83,8 +83,21 @@ def current_member(user: User = Depends(current_user)) -> User:
     return user
 
 
-def college_admin(user: User = Depends(current_member)) -> User:
-    """Admins manage only their own college; every admin query is still college-scoped."""
+EMAIL_UNVERIFIED = "Verify your college email to use CampusPulse"
+
+
+def verified_member(user: User = Depends(current_member)) -> User:
+    """Active-college member whose email ownership is verified. Required for all campus data.
+
+    Only /api/auth/me and the verification endpoints accept unverified members.
+    """
+    if user.email_verified_at is None:
+        raise HTTPException(403, EMAIL_UNVERIFIED)
+    return user
+
+
+def college_admin(user: User = Depends(verified_member)) -> User:
+    """Verified admins manage only their own college; every admin query is still college-scoped."""
     if not user.is_admin:
         raise HTTPException(403, "Admin access required")
     return user

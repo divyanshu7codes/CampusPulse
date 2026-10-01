@@ -22,6 +22,15 @@ services:
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       AI_PROVIDER: ${AI_PROVIDER:-offline}
       CLIP_MODEL: ${CLIP_MODEL:-openai/clip-vit-base-patch32}
+      # Email verification. console prints links to the API logs (local only); set smtp + SMTP_* in .env to deliver.
+      EMAIL_BACKEND: ${EMAIL_BACKEND:-console}
+      EMAIL_FROM: ${EMAIL_FROM:-CampusPulse <no-reply@localhost>}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_SECURITY: ${SMTP_SECURITY:-starttls}
     ports: ["8000:8000"]
     volumes: ["uploads:/app/uploads"]
     depends_on:

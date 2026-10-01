@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Bell, ChevronDown, GraduationCap, LayoutDashboard, LogOut, Menu as MenuIcon, PackageOpen, PackageSearch, Plus, Search, UserRound, X } from 'lucide-react'
+import { Bell, ChevronDown, GraduationCap, LayoutDashboard, LogOut, MailWarning, Menu as MenuIcon, PackageOpen, PackageSearch, Plus, Search, ShieldCheck, UserRound, X } from 'lucide-react'
 import { Link, loginHref, navigate, useLocation } from '../../lib/router'
 import { useApp } from '../../state/AppState'
 import { Avatar } from '../ui/Badges'
@@ -34,10 +34,11 @@ export function Navbar() {
     return () => wide.removeEventListener('change', onChange)
   }, [])
 
+  const verified = Boolean(user?.email_verified)
   const links: NavLink[] = [
     { to: '/browse', label: 'Browse', match: p => p === '/browse' || p.startsWith('/items/') },
-    ...(user ? [{ to: '/my', label: 'My activity', match: (p: string) => p === '/my' }] : []),
-    ...(user?.is_admin ? [{ to: '/admin', label: 'Admin', match: (p: string) => p === '/admin' }] : []),
+    ...(verified ? [{ to: '/my', label: 'My activity', match: (p: string) => p === '/my' }] : []),
+    ...(verified && user?.is_admin ? [{ to: '/admin', label: 'Admin', match: (p: string) => p === '/admin' }] : []),
   ]
   const activityLabel = unreadCount ? `Notifications, ${unreadCount} unread` : 'Notifications'
   const handleSignOut = () => { signOut(); navigate('/') }
@@ -62,7 +63,13 @@ export function Navbar() {
             )}
           </Menu>
 
-          {user && (
+          {user && !verified && (
+            <Link to="/verify-email" className="pill pill-unverified nav-unverified" title="Verify your college email">
+              <MailWarning size={14} aria-hidden="true" />Unverified
+            </Link>
+          )}
+
+          {verified && (
             <Link to="/notifications" className="icon-button nav-bell" aria-label={activityLabel} title="Notifications" aria-current={pathname === '/notifications' ? 'page' : undefined}>
               <Bell size={19} aria-hidden="true" />
               {unreadCount > 0 && <span className="bell-count" aria-hidden="true">{unreadCount > 9 ? '9+' : unreadCount}</span>}
@@ -84,11 +91,14 @@ export function Navbar() {
                       <b>{user.name}</b>
                       <span>{user.email}</span>
                       <span>{user.college.name}</span>
+                      {verified
+                        ? <span className="menu-verified"><ShieldCheck size={14} aria-hidden="true" />Verified college email</span>
+                        : <Link to="/verify-email" className="pill pill-unverified" onClick={close}>Unverified — verify your email</Link>}
                       {user.is_admin && <span className="pill pill-neutral">College admin</span>}
                     </div>
-                    <Link to="/my" className="menu-item" onClick={close}><PackageSearch size={16} aria-hidden="true" /><span>My reports and claims</span></Link>
-                    <Link to="/notifications" className="menu-item" onClick={close}><Bell size={16} aria-hidden="true" /><span>Notifications</span></Link>
-                    {user.is_admin && <Link to="/admin" className="menu-item" onClick={close}><LayoutDashboard size={16} aria-hidden="true" /><span>Admin dashboard</span></Link>}
+                    {verified && <Link to="/my" className="menu-item" onClick={close}><PackageSearch size={16} aria-hidden="true" /><span>My reports and claims</span></Link>}
+                    {verified && <Link to="/notifications" className="menu-item" onClick={close}><Bell size={16} aria-hidden="true" /><span>Notifications</span></Link>}
+                    {verified && user.is_admin && <Link to="/admin" className="menu-item" onClick={close}><LayoutDashboard size={16} aria-hidden="true" /><span>Admin dashboard</span></Link>}
                     <button type="button" className="menu-item menu-danger" onClick={() => { close(); handleSignOut() }}><LogOut size={16} aria-hidden="true" /><span>Sign out</span></button>
                   </>
                 )}
@@ -121,7 +131,7 @@ export function Navbar() {
             <nav aria-label="Mobile" className="drawer-links">
               <Link to="/" className="drawer-link" aria-current={pathname === '/' ? 'page' : undefined}>Home</Link>
               {links.map(link => <Link key={link.to} to={link.to} className="drawer-link" aria-current={link.match(pathname) ? 'page' : undefined}>{link.label}</Link>)}
-              {user && (
+              {verified && (
                 <Link to="/notifications" className="drawer-link" aria-current={pathname === '/notifications' ? 'page' : undefined}>
                   Notifications {unreadCount > 0 && <span className="pill pill-brand">{unreadCount} new</span>}
                 </Link>
@@ -130,7 +140,10 @@ export function Navbar() {
             <div className="drawer-account">
               {user ? (
                 <>
-                  <div className="drawer-user"><Avatar name={user.name} size={36} /><span><b>{user.name}</b><small>{user.email}</small><small>{user.college.name}</small></span></div>
+                  <div className="drawer-user"><Avatar name={user.name} size={36} /><span><b>{user.name}</b><small>{user.email}</small><small>{user.college.name}</small>
+                    {verified
+                      ? <small className="menu-verified"><ShieldCheck size={13} aria-hidden="true" />Verified college email</small>
+                      : <Link to="/verify-email" className="pill pill-unverified">Unverified — verify your email</Link>}</span></div>
                   <button type="button" className="btn btn-ghost btn-md btn-block" onClick={handleSignOut}><LogOut size={16} aria-hidden="true" /><span>Sign out</span></button>
                 </>
               ) : (

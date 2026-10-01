@@ -50,6 +50,12 @@ export default function Auth({ mode }: { mode: 'login' | 'register' }) {
       }
       const data = await api.request<any>(path, { method: 'POST', body: JSON.stringify(fields) })
       await completeSignIn(data.access_token)
+      if (mode === 'register' || data.user?.email_verified === false) {
+        // New and unverified accounts finish on the verification page.
+        notify(mode === 'register' ? 'Account created. Check your college email to verify it.' : 'Verify your college email to continue.', 'success')
+        navigate('/verify-email', { replace: true })
+        return
+      }
       notify(`Welcome${data.user?.name ? `, ${data.user.name}` : ''}!`, 'success')
       navigate(next, { replace: true })
     } catch (err: any) {

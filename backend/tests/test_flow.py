@@ -17,7 +17,7 @@ from sqlalchemy.pool import StaticPool
 from app.config import settings
 from app.db import Base, get_db
 from app.main import app
-from app.models import Claim, College, Item, ItemStatus
+from app.models import Claim, College, Item, ItemStatus, User
 from app.security import hash_join_code, verify_verification_answer
 from app.ai import CLIPImageProvider, OfflineImageProvider, get_image_provider
 from app.matching import (category_similarity, cosine, location_score, matches_for,
@@ -59,7 +59,15 @@ def register(name: str, email: str) -> tuple[str, dict]:
                                                        "college_id": 1, "join_code": TEST_JOIN_CODE})
     assert response.status_code == 201, response.text
     body = response.json()
+    mark_verified(body["user"]["id"])
     return body["access_token"], body["user"]
+
+
+def mark_verified(user_id: int) -> None:
+    """Test-only setup: these flows need an active member (the real path is the emailed link)."""
+    with TestingSession() as db:
+        db.get(User, user_id).email_verified_at = datetime.now(timezone.utc)
+        db.commit()
 
 
 def auth(token: str) -> dict[str, str]:

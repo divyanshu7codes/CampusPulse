@@ -2,7 +2,7 @@ import { ReactElement, useEffect, useRef } from 'react'
 import { Footer } from './components/layout/Footer'
 import { Navbar } from './components/layout/Navbar'
 import { ToastRegion } from './components/ui/Feedback'
-import { matchPath, useLocation } from './lib/router'
+import { matchPath, navigate, useLocation } from './lib/router'
 import Admin from './pages/Admin'
 import Auth from './pages/Auth'
 import Browse from './pages/Browse'
@@ -12,6 +12,7 @@ import MyActivity from './pages/MyActivity'
 import NotFound from './pages/NotFound'
 import Notifications from './pages/Notifications'
 import Report from './pages/Report'
+import VerifyEmail from './pages/VerifyEmail'
 import { AppStateProvider, useApp } from './state/AppState'
 
 function resolveRoute(pathname: string): { title: string; element: ReactElement } {
@@ -28,16 +29,25 @@ function resolveRoute(pathname: string): { title: string; element: ReactElement 
   if (path === '/admin') return { title: 'Admin dashboard', element: <Admin /> }
   if (path === '/login') return { title: 'Sign in', element: <Auth mode="login" /> }
   if (path === '/register') return { title: 'Create an account', element: <Auth mode="register" /> }
+  if (path === '/verify-email') return { title: 'Verify your college email', element: <VerifyEmail /> }
   return { title: 'Page not found', element: <NotFound /> }
 }
 
+/** Pages a signed-in but unverified member may open. The API enforces the real rule. */
+const UNVERIFIED_ALLOWED = new Set(['/', '/login', '/register', '/verify-email'])
+
 function Shell() {
   const { pathname, hash } = useLocation()
-  const { findItem } = useApp()
-  const route = resolveRoute(pathname)
+  const { findItem, user } = useApp()
+  const path = pathname.replace(/\/+$/, '') || '/'
+  const gated = Boolean(user && !user.email_verified) && !UNVERIFIED_ALLOWED.has(path)
+  const route = gated ? { title: 'Verify your college email', element: <VerifyEmail /> } : resolveRoute(pathname)
   const main = useRef<HTMLElement>(null)
   const firstRender = useRef(true)
-  const isAuth = pathname === '/login' || pathname === '/register'
+  const isAuth = pathname === '/login' || pathname === '/register' || pathname === '/verify-email' || gated
+
+  // Unverified members are sent to the verification page instead of campus pages.
+  useEffect(() => { if (gated) navigate('/verify-email', { replace: true }) }, [gated])
 
   // Page title (item pages use the item's name once it's known).
   const itemMatch = matchPath('/items/:id', pathname)

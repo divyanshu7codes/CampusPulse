@@ -19,6 +19,10 @@
 .avatar-trigger[aria-expanded="true"] { border-color: var(--forest-500); }
 .nav-auth { display: flex; align-items: center; }
 .nav-college { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.verify-icon { width: 48px; height: 48px; display: grid; place-items: center; border-radius: var(--r-md); background: var(--warning-100); color: var(--warning-700); }
+.verify-icon.verify-ok { background: var(--found-100); color: var(--found-700); }
+.verify-note { font-size: var(--text-sm); color: var(--text-muted); }
+.drawer-user .pill-unverified { justify-self: start; margin-top: 4px; }
 .nav-college svg { flex: none; }
 .nav-burger { display: none; }
 @media (max-width: 959px) {
