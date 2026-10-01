@@ -39,7 +39,7 @@ export function Navbar() {
     ...(user ? [{ to: '/my', label: 'My activity', match: (p: string) => p === '/my' }] : []),
     ...(user?.is_admin ? [{ to: '/admin', label: 'Admin', match: (p: string) => p === '/admin' }] : []),
   ]
-  const activityLabel = unreadCount ? `Activity, ${unreadCount} unread` : 'Activity'
+  const activityLabel = unreadCount ? `Notifications, ${unreadCount} unread` : 'Notifications'
   const handleSignOut = () => { signOut(); navigate('/') }
 
   return (
@@ -63,7 +63,7 @@ export function Navbar() {
           </Menu>
 
           {user && (
-            <Link to="/notifications" className="icon-button nav-bell" aria-label={activityLabel} title="Activity" aria-current={pathname === '/notifications' ? 'page' : undefined}>
+            <Link to="/notifications" className="icon-button nav-bell" aria-label={activityLabel} title="Notifications" aria-current={pathname === '/notifications' ? 'page' : undefined}>
               <Bell size={19} aria-hidden="true" />
               {unreadCount > 0 && <span className="bell-count" aria-hidden="true">{unreadCount > 9 ? '9+' : unreadCount}</span>}
             </Link>
@@ -87,7 +87,7 @@ export function Navbar() {
                       {user.is_admin && <span className="pill pill-neutral">College admin</span>}
                     </div>
                     <Link to="/my" className="menu-item" onClick={close}><PackageSearch size={16} aria-hidden="true" /><span>My reports and claims</span></Link>
-                    <Link to="/notifications" className="menu-item" onClick={close}><Bell size={16} aria-hidden="true" /><span>Activity</span></Link>
+                    <Link to="/notifications" className="menu-item" onClick={close}><Bell size={16} aria-hidden="true" /><span>Notifications</span></Link>
                     {user.is_admin && <Link to="/admin" className="menu-item" onClick={close}><LayoutDashboard size={16} aria-hidden="true" /><span>Admin dashboard</span></Link>}
                     <button type="button" className="menu-item menu-danger" onClick={() => { close(); handleSignOut() }}><LogOut size={16} aria-hidden="true" /><span>Sign out</span></button>
                   </>
@@ -123,7 +123,7 @@ export function Navbar() {
               {links.map(link => <Link key={link.to} to={link.to} className="drawer-link" aria-current={link.match(pathname) ? 'page' : undefined}>{link.label}</Link>)}
               {user && (
                 <Link to="/notifications" className="drawer-link" aria-current={pathname === '/notifications' ? 'page' : undefined}>
-                  Activity {unreadCount > 0 && <span className="pill pill-brand">{unreadCount} new</span>}
+                  Notifications {unreadCount > 0 && <span className="pill pill-brand">{unreadCount} new</span>}
                 </Link>
               )}
             </nav>

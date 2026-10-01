@@ -14,7 +14,7 @@ from fastapi import Depends, HTTPException
 from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
-from app.models import Claim, College, Item, MembershipPolicy, User
+from app.models import Claim, College, Item, MembershipPolicy, Notification, User
 from app.security import current_user, verify_join_code
 
 DOMAIN_PATTERN = re.compile(r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
@@ -96,6 +96,12 @@ def items_in_college(user: User) -> Select:
 
 def claims_in_college(user: User) -> Select:
     return select(Claim).where(Claim.college_id == user.college_id)
+
+
+def notifications_for(user: User) -> Select:
+    """Only the caller's own notifications, and only within the caller's college."""
+    return select(Notification).where(Notification.recipient_user_id == user.id,
+                                      Notification.college_id == user.college_id)
 
 
 def get_item_for_user(db: Session, item_id: int, user: User, *, for_update: bool = False) -> Item:

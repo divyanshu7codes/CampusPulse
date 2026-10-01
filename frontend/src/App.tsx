@@ -24,7 +24,7 @@ function resolveRoute(pathname: string): { title: string; element: ReactElement 
   if (path === '/report/found') return { title: 'Report a found item', element: <Report kind="found" /> }
   if (path === '/report') return { title: 'Report a lost item', element: <Report kind="lost" /> }
   if (path === '/my') return { title: 'My activity', element: <MyActivity /> }
-  if (path === '/notifications') return { title: 'Activity', element: <Notifications /> }
+  if (path === '/notifications') return { title: 'Notifications', element: <Notifications /> }
   if (path === '/admin') return { title: 'Admin dashboard', element: <Admin /> }
   if (path === '/login') return { title: 'Sign in', element: <Auth mode="login" /> }
   if (path === '/register') return { title: 'Create an account', element: <Auth mode="register" /> }

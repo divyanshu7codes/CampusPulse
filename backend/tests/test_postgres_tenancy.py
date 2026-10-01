@@ -76,7 +76,7 @@ def test_postgres_0006_backfill_constraints_and_data_preservation(pg_url):
     command.upgrade(config, "head")
     engine = create_engine(pg_url)
     with engine.begin() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261001_0006"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261002_0007"
         assert connection.execute(text("SELECT slug, membership_policy FROM colleges")).all() == [("default", "closed")]
         for table in ("users", "items", "claims"):
             assert connection.execute(text(f"SELECT COUNT(*) FROM {table} WHERE college_id IS NULL")).scalar_one() == 0
@@ -154,6 +154,86 @@ def test_postgres_vector_and_spatial_matching_is_college_scoped(pg_url):
         assert matches.json()[0]["signals"]["image"] is not None  # pgvector path was used
         assert client.get(f"/api/items/{alpha_lost['id']}/matches", headers=beta).status_code == 404
         assert {i["id"] for i in client.get("/api/items", headers=beta).json()} == {beta_found["id"]}
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous
+        engine.dispose()
+
+
+def test_postgres_notifications_flow_dedupe_and_isolation(pg_url):
+    command.upgrade(_alembic(pg_url), "head")
+    from fastapi.testclient import TestClient
+    from app import notifications as service
+    from app.db import get_db
+    from app.main import app
+    from app.models import College, Item, Notification, NotificationType, User
+    from app.security import hash_join_code
+
+    engine = create_engine(pg_url)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    with Session() as db:
+        db.add_all([College(slug="alpha", name="Alpha", membership_policy="join_code", allowed_email_domains=[],
+                            join_code_hash=hash_join_code("ALPHA-CODE"), center_latitude=28.6, center_longitude=77.2),
+                    College(slug="beta", name="Beta", membership_policy="join_code", allowed_email_domains=[],
+                            join_code_hash=hash_join_code("BETA-CODE"), center_latitude=28.6, center_longitude=77.2)])
+        db.commit()
+        ids = {c.slug: c.id for c in db.query(College).all()}
+
+    def override():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    previous = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override
+    client = TestClient(app)
+    try:
+        def member(name, slug):
+            response = client.post("/api/auth/register", json={"name": name, "email": f"{name}@mail.example", "password": "safe-password-123",
+                                                                "college_id": ids[slug], "join_code": f"{slug.upper()}-CODE"})
+            assert response.status_code == 201, response.text
+            return {"Authorization": f"Bearer {response.json()['access_token']}"}, response.json()["user"]
+
+        def item(headers, status, **extra):
+            body = {"status": status, "title": "Silver laptop", "description": "metal laptop", "category": "Electronics",
+                    "location_name": "Library", "latitude": 28.6, "longitude": 77.2, "occurred_at": datetime.now(timezone.utc).isoformat(), **extra}
+            created = client.post("/api/items", headers=headers, json=body)
+            assert created.status_code == 201, created.text
+            return created.json()
+
+        loser, loser_user = member("pg-loser", "alpha")
+        finder, finder_user = member("pg-finder", "alpha")
+        outsider, outsider_user = member("pg-outsider", "beta")
+        lost = item(loser, "lost")
+        found = item(finder, "found", verification_question="Sticker colour?", verification_answer="red")
+        item(outsider, "found")  # identical report in another college: must not notify alpha users
+
+        assert [n["type"] for n in client.get("/api/notifications", headers=loser).json()] == ["MATCH_FOUND"]
+        claim = client.post(f"/api/items/{found['id']}/claims", headers=loser, json={"message": "It is mine", "verification_answer": "red"})
+        assert claim.status_code == 201
+        assert client.get("/api/notifications/unread-count", headers=finder).json() == {"count": 1}
+        assert client.patch(f"/api/claims/{claim.json()['id']}", headers=finder, json={"status": "approved"}).status_code == 200
+        assert {n["type"] for n in client.get("/api/notifications", headers=loser).json()} == {"MATCH_FOUND", "CLAIM_APPROVED"}
+        assert client.get("/api/notifications", headers=outsider).json() == []
+        note_id = client.get("/api/notifications", headers=loser).json()[0]["id"]
+        assert client.patch(f"/api/notifications/{note_id}/read", headers=outsider).status_code == 404
+        assert client.post("/api/notifications/read-all", headers=loser, json={}).json()["updated"] == 2
+
+        with Session() as db:
+            recipient, db_item = db.get(User, loser_user["id"]), db.get(Item, found["id"])
+            assert service.create_notification(db, recipient=recipient, type=NotificationType.MATCH_FOUND, item=db_item,
+                                               dedupe_key=f"match:{lost['id']}:{found['id']}", title="t", message="m") is False  # ON CONFLICT
+            db.commit()
+            db.add(Notification(college_id=ids["beta"], recipient_user_id=outsider_user["id"], type="MATCH_FOUND", title="t",
+                                message="m", related_item_id=found["id"], dedupe_key="forged"))
+            with pytest.raises(IntegrityError):
+                db.commit()
+            db.rollback()
+            assert db.query(Notification).count() == 3  # MATCH_FOUND, CLAIM_SUBMITTED, CLAIM_APPROVED
     finally:
         if previous is None:
             app.dependency_overrides.pop(get_db, None)

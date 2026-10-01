@@ -85,6 +85,7 @@ Apply the current schema from `backend/` with `alembic upgrade head`. To inspect
 4. `20260929_0004`: maps `Item.location`, ensures the GiST index, and backfills geography points from stored coordinates.
 5. `20260929_0005`: records embedding-provider identities; old image provenance is read from metadata, and unverified legacy text vectors use lexical text matching.
 6. `20261001_0006`: multi-college tenancy. Creates `colleges` and adds `college_id` to users, items and claims. If data already exists it creates one placeholder college (`default`, "Default College", registration **closed**, centred on the configured campus coordinates) and backfills every row into it, then makes `college_id` required and adds foreign keys, same-college composite keys and indexes. A fresh database gets no college. Downgrade refuses to run while more than one college exists, because removing `college_id` would merge tenants.
+7. `20261002_0007`: server-backed notifications. Adds a `notifications` table (same-college composite foreign keys to recipient, item and claim; `UNIQUE(recipient_user_id, dedupe_key)`; read-state indexes) and `UNIQUE(id, college_id)` on claims. Additions only; no rows are rewritten and nothing is backfilled.
 
 Vector columns are nullable to preserve existing reports. SQLite stores vectors as JSON and uses a text placeholder for `location`; spatial SQL runs only on PostgreSQL. PostgreSQL migrations and PostGIS operations must be exercised against a real server before deployment.
 
@@ -122,6 +123,20 @@ python -m app.cli admins revoke <email>
 python -m app.cli admins list [--college <slug>]
 ```
 
+## Notifications
+
+Notifications are created only by the server (`backend/app/notifications.py`), stored per recipient, and scoped to the recipient's college:
+
+| Type | When | Recipient |
+|---|---|---|
+| `MATCH_FOUND` | A new report, or a new photo on a report, gives a match scored ≥ 0.72 (the existing "high" confidence) | Owner of the existing counterpart report (never the new report's owner, never a self-match) |
+| `CLAIM_SUBMITTED` | A claim is left pending (correct answer, or no private question). Wrong answers do not notify. | Item owner (not college admins) |
+| `CLAIM_APPROVED` | A claim is approved | Claimant |
+| `CLAIM_REJECTED` | A claim is declined, or closed because another claim was approved | Claimant |
+| `ITEM_RECOVERED` | A college admin (not the owner) approves a claim | Item owner |
+
+Each (recipient, dedupe key) can exist only once, so retries and repeated match scans never duplicate a notification. Claim notifications commit atomically with the claim change; match notifications are written after the report is saved and can never fail the report or upload. Messages never contain private questions or answers, emails or scores. The web app polls the unread count about once a minute while the tab is visible. Email delivery is not implemented. Historical events from before this feature were not backfilled; My Activity still shows the full claim history.
+
 ## API overview
 
 - `GET /api/colleges` (public: colleges open for sign-up, with domain hints; never join-code hashes)
@@ -131,6 +146,7 @@ python -m app.cli admins list [--college <slug>]
 - `GET /api/items/{id}/claim-question`, `POST /api/items/{id}/claims`
 - `GET /api/claims`, `PATCH /api/claims/{id}` (owner/admin review)
 - `GET /api/dashboard` (admin of the user's own college), `GET /health`
+- `GET /api/notifications?unread_only=&limit=&before_id=` (newest first, at most 100 per page), `GET /api/notifications/unread-count`, `PATCH /api/notifications/{id}/read`, `POST /api/notifications/read-all` with optional `{"up_to_id": n}` (own notifications only; others' return 404)
 
 ## Demo walkthrough
 
@@ -141,8 +157,8 @@ No demo account or personal-looking seed data is inserted automatically. First c
 ### Automated checks
 
 - Python compilation (`compileall`): passed.
-- Backend test suite: **64 passed** (including 27 two-college isolation tests and 12 migration tests); the 2 PostgreSQL tests skip unless `TEST_POSTGRES_ADMIN_URL` is set.
-- PostgreSQL/PostGIS/pgvector tenancy tests (`tests/test_postgres_tenancy.py`, run inside the Compose network): **2 passed**. They create and drop their own `campuspulse_test_*` database.
+- Backend test suite: **89 passed** (including 27 two-college isolation tests, 23 notification tests and 14 migration tests); the 3 PostgreSQL tests skip unless `TEST_POSTGRES_ADMIN_URL` is set.
+- PostgreSQL/PostGIS/pgvector tests (`tests/test_postgres_tenancy.py`, run inside the Compose network): **3 passed**, including notifications on PostgreSQL. They create and drop their own `campuspulse_test_*` database.
 - Matching tests: **6 passed**.
 - TypeScript check (`npm exec -- tsc --noEmit`): passed.
 - Docker Compose configuration validation: passed.
@@ -174,4 +190,5 @@ This verification describes a college/resume MVP and does not certify the applic
 - College membership is checked by email domain and/or join code only. Email ownership is not verified yet, so a domain-only policy trusts the address the person types. Join codes have no rate limiting beyond slow hashing.
 - Uploaded photos are served from `/uploads` by unguessable file names without an authentication check, so a leaked photo URL can be opened by anyone.
 - Moving a user (and their reports and claims) to another college is not supported by the CLI.
+- Notifications arrive by polling (about once a minute while the tab is visible), not push. There is no email delivery and no retention/cleanup job yet.
 - Production use needs HTTPS, operational secret management, backup/retention policy, monitoring, and deployment tests against actual PostgreSQL/PostGIS and Docker.

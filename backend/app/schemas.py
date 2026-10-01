@@ -156,3 +156,29 @@ class DashboardOut(BaseModel):
     open_found: int
     pending_claims: int
     recent_reports: list[ItemOut]
+
+
+class NotificationOut(BaseModel):
+    """Never exposes college_id, recipient_user_id or dedupe_key."""
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    type: str
+    title: str
+    message: str
+    related_item_id: int | None
+    related_claim_id: int | None
+    is_read: bool
+    created_at: datetime
+    read_at: datetime | None
+
+
+class UnreadCountOut(BaseModel):
+    count: int
+
+
+class ReadAllIn(BaseModel):
+    up_to_id: int | None = Field(default=None, ge=1)
+
+
+class ReadAllOut(BaseModel):
+    updated: int

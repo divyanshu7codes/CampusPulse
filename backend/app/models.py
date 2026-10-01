@@ -132,6 +132,7 @@ Index("ix_items_text_embedding_hnsw", Item.text_embedding, postgresql_using="hns
 class Claim(Base):
     __tablename__ = "claims"
     __table_args__ = (
+        UniqueConstraint("id", "college_id", name="uq_claims_id_college_id"),
         ForeignKeyConstraint(["item_id", "college_id"], ["items.id", "items.college_id"], name="fk_claims_item_same_college"),
         ForeignKeyConstraint(["claimant_id", "college_id"], ["users.id", "users.college_id"], name="fk_claims_claimant_same_college"),
         ForeignKeyConstraint(["reviewed_by_id", "college_id"], ["users.id", "users.college_id"], name="fk_claims_reviewer_same_college"),
@@ -156,3 +157,40 @@ class MatchFeedback(Base):
     item_a_id: Mapped[int] = mapped_column(Integer, index=True)
     item_b_id: Mapped[int] = mapped_column(Integer, index=True)
     score: Mapped[float] = mapped_column(Float)
+
+
+class NotificationType(str, Enum):
+    MATCH_FOUND = "MATCH_FOUND"
+    CLAIM_SUBMITTED = "CLAIM_SUBMITTED"
+    CLAIM_APPROVED = "CLAIM_APPROVED"
+    CLAIM_REJECTED = "CLAIM_REJECTED"
+    ITEM_RECOVERED = "ITEM_RECOVERED"
+
+
+class Notification(Base):
+    """Server-generated, per-recipient notification. Created only by app.notifications."""
+    __tablename__ = "notifications"
+    __table_args__ = (
+        CheckConstraint("type IN ('MATCH_FOUND', 'CLAIM_SUBMITTED', 'CLAIM_APPROVED', 'CLAIM_REJECTED', 'ITEM_RECOVERED')",
+                        name="ck_notifications_type"),
+        UniqueConstraint("recipient_user_id", "dedupe_key", name="uq_notifications_recipient_dedupe"),
+        ForeignKeyConstraint(["recipient_user_id", "college_id"], ["users.id", "users.college_id"],
+                             name="fk_notifications_recipient_same_college"),
+        ForeignKeyConstraint(["related_item_id", "college_id"], ["items.id", "items.college_id"],
+                             name="fk_notifications_item_same_college"),
+        ForeignKeyConstraint(["related_claim_id", "college_id"], ["claims.id", "claims.college_id"],
+                             name="fk_notifications_claim_same_college"),
+        Index("ix_notifications_recipient_read_created", "recipient_user_id", "is_read", "created_at"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    college_id: Mapped[int] = mapped_column(ForeignKey("colleges.id", name="fk_notifications_college_id"), index=True)
+    recipient_user_id: Mapped[int] = mapped_column(Integer)
+    type: Mapped[str] = mapped_column(String(32))
+    title: Mapped[str] = mapped_column(String(200))
+    message: Mapped[str] = mapped_column(String(1000))
+    related_item_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    related_claim_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dedupe_key: Mapped[str] = mapped_column(String(120))
+    is_read: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

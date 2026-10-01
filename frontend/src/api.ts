@@ -8,6 +8,9 @@ export type Match = { item:Item; score:number; distance_meters:number; time_diff
 export type ClaimQuestion = { question:string|null; required:boolean }
 export type ClaimReceipt = { id:number; item_id:number; status:'pending'|'approved'|'rejected'; verification_passed:boolean|null; created_at:string }
 export type ClaimRecord = ClaimReceipt & { college_id:number; claimant_id:number; message:string; reviewed_by_id:number|null; reviewed_at:string|null; claimant_name:string|null; claimant_email:string|null; item:Item|null }
+export type NotificationType = 'MATCH_FOUND'|'CLAIM_SUBMITTED'|'CLAIM_APPROVED'|'CLAIM_REJECTED'|'ITEM_RECOVERED'
+/** Server-generated notification for the signed-in user (always scoped to their own college). */
+export type Notification = { id:number; type:NotificationType; title:string; message:string; related_item_id:number|null; related_claim_id:number|null; is_read:boolean; created_at:string; read_at:string|null }
 const token = () => localStorage.getItem('token') || ''
 async function request<T>(path:string, init:RequestInit={}):Promise<T> {
   const headers = new Headers(init.headers)
@@ -41,4 +44,15 @@ export const api = {
   claim: (id:number,data:{message:string;verification_answer?:string}) => request<ClaimReceipt>(`/api/items/${id}/claims`,{method:'POST',body:JSON.stringify(data)}),
   review: (id:number,status:'approved'|'rejected') => request<ClaimRecord>(`/api/claims/${id}`,{method:'PATCH',body:JSON.stringify({status})}),
   dashboard: () => request<any>('/api/dashboard'),
+  notifications: (params:{unread_only?:boolean; limit?:number; before_id?:number}={}) => {
+    const qs = new URLSearchParams()
+    if (params.unread_only) qs.set('unread_only','true')
+    if (params.limit) qs.set('limit',String(params.limit))
+    if (params.before_id) qs.set('before_id',String(params.before_id))
+    const query = qs.toString()
+    return request<Notification[]>(`/api/notifications${query ? `?${query}` : ''}`)
+  },
+  unreadCount: () => request<{count:number}>('/api/notifications/unread-count'),
+  markNotificationRead: (id:number) => request<Notification>(`/api/notifications/${id}/read`,{method:'PATCH'}),
+  markAllNotificationsRead: (up_to_id?:number) => request<{updated:number}>('/api/notifications/read-all',{method:'POST',body:JSON.stringify(up_to_id ? {up_to_id} : {})}),
 }

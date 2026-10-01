@@ -1,6 +1,5 @@
 import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ClaimRecord, College, Item } from '../api'
-import { ActivityEvent, deriveActivity, loadReadIds, saveReadIds } from '../lib/activity'
 import { CAMPUS_CENTER } from '../lib/items'
 
 export type User = { id: number; name: string; email: string; is_admin: boolean; college_id: number; college: College }
@@ -38,11 +37,14 @@ type AppState = {
   /** Items seen outside the 200-item list (e.g. via a match) so detail pages can render them. */
   rememberItem: (item: Item) => void
   findItem: (id: number) => Item | undefined
-  activity: ActivityEvent[]
+  /** Unread notifications for the signed-in user, as reported by the server. */
   unreadCount: number
-  isRead: (id: string) => boolean
-  markRead: (ids: string[]) => void
+  /** Re-reads the server unread count (e.g. after marking notifications read). */
+  refreshUnread: () => Promise<void>
 }
+
+/** How often the unread count is re-checked while the tab is visible. */
+const UNREAD_POLL_MS = 60_000
 
 const Context = createContext<AppState | null>(null)
 
@@ -56,8 +58,37 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const [dashboard, setDashboard] = useState<Dashboard | null>(null)
   const [toast, setToast] = useState<Toast | null>(null)
   const [extraItems, setExtraItems] = useState<Record<number, Item>>({})
-  const [readIds, setReadIds] = useState<Set<string>>(new Set())
+  const [unreadCount, setUnreadCount] = useState(0)
+  /** Last count seen by this tab; null until the first check after sign-in. */
+  const lastUnread = useRef<number | null>(null)
   const toastTimer = useRef<number | undefined>(undefined)
+
+  const dismissToast = useCallback(() => {
+    window.clearTimeout(toastTimer.current)
+    setToast(null)
+  }, [])
+
+  const notify = useCallback((message: string, tone: ToastTone = 'info') => {
+    window.clearTimeout(toastTimer.current)
+    setToast({ id: Date.now(), message, tone })
+    toastTimer.current = window.setTimeout(() => setToast(null), tone === 'error' ? 7000 : 4000)
+  }, [])
+
+  // The server is the only source of notification state; nothing is kept in localStorage.
+  const checkUnread = useCallback(async (fromPoll: boolean) => {
+    if (!localStorage.getItem('token')) return
+    try {
+      const { count } = await api.unreadCount()
+      if (!localStorage.getItem('token')) return // signed out while the request was in flight
+      if (fromPoll && lastUnread.current !== null && count > lastUnread.current) notify('You have a new notification')
+      lastUnread.current = count
+      setUnreadCount(count)
+    } catch (e) {
+      console.warn(e)
+    }
+  }, [notify])
+
+  const refreshUnread = useCallback(() => checkUnread(false), [checkUnread])
 
   // Reports are college-scoped and members-only: guests never request them.
   // With a token: items first, then the signed-in data. Failures of the
@@ -84,24 +115,26 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       setUser(me)
       setClaims(await api.claims())
       if (me.is_admin) setDashboard(await api.dashboard())
+      await checkUnread(false)
     } catch (e) {
       console.warn(e)
     }
     setSessionLoading(false)
-  }, [])
+  }, [checkUnread])
 
   useEffect(() => { refresh() }, [refresh])
 
-  const dismissToast = useCallback(() => {
-    window.clearTimeout(toastTimer.current)
-    setToast(null)
-  }, [])
-
-  const notify = useCallback((message: string, tone: ToastTone = 'info') => {
-    window.clearTimeout(toastTimer.current)
-    setToast({ id: Date.now(), message, tone })
-    toastTimer.current = window.setTimeout(() => setToast(null), tone === 'error' ? 7000 : 4000)
-  }, [])
+  // Poll the unread count only while signed in and only while the tab is visible.
+  useEffect(() => {
+    if (!user) return
+    const tick = () => { if (document.visibilityState === 'visible') checkUnread(true) }
+    const timer = window.setInterval(tick, UNREAD_POLL_MS)
+    document.addEventListener('visibilitychange', tick)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', tick)
+    }
+  }, [user?.id, checkUnread])
 
   const completeSignIn = useCallback(async (accessToken: string) => {
     localStorage.setItem('token', accessToken)
@@ -116,6 +149,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     setExtraItems({})
     setClaims([])
     setDashboard(null)
+    setUnreadCount(0)
+    lastUnread.current = null
     setSessionLoading(false)
     notify('Signed out')
   }, [notify])
@@ -127,24 +162,6 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   // Prefer the freshest list entry; fall back to items remembered from matches or creation.
   const findItem = useCallback((id: number) => items.find(item => item.id === id) ?? extraItems[id], [items, extraItems])
 
-  useEffect(() => { setReadIds(user ? loadReadIds(user.id) : new Set()) }, [user?.id])
-
-  const activity = useMemo(() => (user ? deriveActivity(claims, items, user) : []), [claims, items, user])
-  const unreadCount = useMemo(() => activity.filter(event => !event.self && !readIds.has(event.id)).length, [activity, readIds])
-
-  const markRead = useCallback((ids: string[]) => {
-    if (!user || ids.length === 0) return
-    setReadIds(prev => {
-      const next = new Set(prev)
-      ids.forEach(id => next.add(id))
-      saveReadIds(user.id, next)
-      return next
-    })
-  }, [user])
-
-  const selfIds = useMemo(() => new Set(activity.filter(event => event.self).map(event => event.id)), [activity])
-  const isRead = useCallback((id: string) => selfIds.has(id) || readIds.has(id), [readIds, selfIds])
-
   const campusCenter = useMemo<[number, number]>(
     () => (user?.college ? [user.college.center_latitude, user.college.center_longitude] : CAMPUS_CENTER),
     [user?.college?.center_latitude, user?.college?.center_longitude],
@@ -153,7 +170,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const value: AppState = {
     user, sessionLoading, items, itemsLoading, itemsError, claims, dashboard, campusCenter,
     refresh, completeSignIn, signOut, toast, notify, dismissToast,
-    rememberItem, findItem, activity, unreadCount, isRead, markRead,
+    rememberItem, findItem, unreadCount, refreshUnread,
   }
   return <Context.Provider value={value}>{children}</Context.Provider>
 }

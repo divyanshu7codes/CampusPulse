@@ -2,7 +2,7 @@ from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timezone
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
@@ -17,7 +17,9 @@ from app.db import Base, engine, get_db
 from app.matching import matches_for
 from app.models import Claim, ClaimStatus, College, Item, ItemStatus, MembershipPolicy, User
 from app.schemas import (ClaimCreate, ClaimOut, ClaimQuestionOut, ClaimReceipt, ClaimReview, CollegePublic, CollegeStats,
-                         DashboardOut, ItemCreate, ItemOut, LoginIn, MatchOut, RegisterIn, TokenOut, UserOut)
+                         DashboardOut, ItemCreate, ItemOut, LoginIn, MatchOut, NotificationOut, ReadAllIn, ReadAllOut,
+                         RegisterIn, TokenOut, UnreadCountOut, UserOut)
+from app import notifications
 from app.security import create_token, hash_password, hash_verification_answer, verify_password, verify_verification_answer
 from app.tenancy import (CODE_POLICIES, DOMAIN_POLICIES, claims_in_college, college_admin, current_member, ensure_same_college,
                          get_claim_for_user, get_item_for_user, items_in_college, membership_allowed, registration_open)
@@ -145,6 +147,7 @@ def create_item(payload: ItemCreate, db: Session = Depends(get_db), user: User =
     if db.bind.dialect.name == "postgresql":
         db.execute(text("UPDATE items SET location = ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography WHERE id = :id"), {"lng": item.longitude, "lat": item.latitude, "id": item.id})
     db.commit(); db.refresh(item)
+    notifications.safe_notify_matches(db, item)  # after the report is saved; never fails the request
     return item
 
 
@@ -178,6 +181,7 @@ async def upload_image(item_id: int, image: UploadFile = File(...), db: Session 
         stored_path.unlink(missing_ok=True)
         db.rollback()
         raise
+    notifications.safe_notify_matches(db, item)  # the photo can change scores; duplicates are skipped
     return item
 
 
@@ -229,6 +233,8 @@ def create_claim(item_id: int, payload: ClaimCreate, db: Session = Depends(get_d
     )
     db.add(claim)
     try:
+        db.flush()
+        notifications.notify_claim_submitted(db, claim, item, user)  # same transaction as the claim
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -270,14 +276,18 @@ def review_claim(claim_id: int, payload: ClaimReview, db: Session = Depends(get_
     claim.status = ClaimStatus(payload.status)
     claim.reviewed_by_id = user.id
     claim.reviewed_at = reviewed_at
+    auto_rejected: list[Claim] = []
     if payload.status == "approved":
         item.status = ItemStatus.resolved
+        auto_rejected = db.scalars(claims_in_college(user).where(
+            Claim.item_id == item.id, Claim.id != claim.id, Claim.status == ClaimStatus.pending)).all()
         db.execute(update(Claim).where(
             Claim.college_id == user.college_id,
             Claim.item_id == item.id,
             Claim.id != claim.id,
             Claim.status == ClaimStatus.pending,
         ).values(status=ClaimStatus.rejected, reviewed_by_id=user.id, reviewed_at=reviewed_at))
+    notifications.notify_claim_reviewed(db, claim, item, user, auto_rejected)  # same transaction as the review
     db.commit()
     db.refresh(claim)
     ensure_same_college(user, claim, item)
@@ -297,3 +307,25 @@ def dashboard(db: Session = Depends(get_db), admin: User = Depends(college_admin
             "pending_claims": db.scalar(select(func.count(Claim.id)).where(
                 Claim.college_id == admin.college_id, Claim.status == ClaimStatus.pending)) or 0,
             "recent_reports": db.scalars(items_in_college(admin).order_by(Item.created_at.desc()).limit(8)).all()}
+
+
+@app.get("/api/notifications", response_model=list[NotificationOut])
+def list_notifications(unread_only: bool = False, limit: int = Query(30, ge=1), before_id: int | None = Query(None, ge=1),
+                       db: Session = Depends(get_db), user: User = Depends(current_member)):
+    return notifications.list_notifications(db, user, unread_only=unread_only, limit=limit, before_id=before_id)
+
+
+@app.get("/api/notifications/unread-count", response_model=UnreadCountOut)
+def notification_unread_count(db: Session = Depends(get_db), user: User = Depends(current_member)):
+    return {"count": notifications.unread_count(db, user)}
+
+
+@app.patch("/api/notifications/{notification_id}/read", response_model=NotificationOut)
+def mark_notification_read(notification_id: int, db: Session = Depends(get_db), user: User = Depends(current_member)):
+    return notifications.mark_read(db, user, notification_id)
+
+
+@app.post("/api/notifications/read-all", response_model=ReadAllOut)
+def mark_all_notifications_read(payload: ReadAllIn = Body(default_factory=ReadAllIn), db: Session = Depends(get_db),
+                                user: User = Depends(current_member)):
+    return {"updated": notifications.mark_all_read(db, user, payload.up_to_id)}

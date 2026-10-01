@@ -28,7 +28,7 @@ export function Footer() {
           {user ? (
             <>
               <Link to="/my">My reports and claims</Link>
-              <Link to="/notifications">Activity</Link>
+              <Link to="/notifications">Notifications</Link>
             </>
           ) : (
             <>

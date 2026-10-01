@@ -194,6 +194,11 @@
 .activity-title a { color: var(--ink-900); text-decoration: none; font-weight: 600; }
 .activity.is-unread .activity-title a { font-weight: 700; }
 .activity-title a:focus-visible { outline: none; }
+.activity-link { padding: 0; border: 0; background: none; font: inherit; text-align: left; color: var(--ink-900); font-weight: 600; cursor: pointer; }
+.activity.is-unread .activity-link { font-weight: 700; }
+.activity-link:focus-visible { outline: none; }
+.activity-more { display: flex; justify-content: center; margin-top: var(--s-4); }
+.activity-feedback { margin-top: var(--s-5); }
 .activity-body { font-size: var(--text-sm); color: var(--text-muted); margin-top: 2px; }
 .activity-time { font-size: var(--text-xs); color: var(--text-muted); white-space: nowrap; padding-top: 3px; }
 .unread-dot { position: absolute; left: 8px; top: 50%; width: 7px; height: 7px; margin-top: -3px; border-radius: 50%; background: var(--forest-500); }

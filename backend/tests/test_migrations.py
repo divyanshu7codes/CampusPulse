@@ -113,7 +113,7 @@ def test_fresh_database_upgrade_to_head_creates_application_tables(tmp_path, mon
     with engine.connect() as connection:
         table_names = set(inspect(connection).get_table_names())
         assert {"users", "items", "claims", "match_feedback"}.issubset(table_names)
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261001_0006"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261002_0007"
         item_columns = {column["name"] for column in inspect(connection).get_columns("items")}
         assert {"text_embedding", "location", "image_embedding_provider", "text_embedding_provider"}.issubset(item_columns)
     engine.dispose()
@@ -304,3 +304,62 @@ def test_0006_downgrade_preserves_rows_and_refuses_to_merge_colleges(tmp_path, m
         assert "college_id" not in {c["name"] for c in inspect(connection).get_columns("items")}
     engine.dispose()
     command.upgrade(config, "head")  # and it re-applies cleanly
+
+
+def test_0007_adds_notifications_without_touching_or_backfilling_data(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'notifications.db').as_posix()}"
+    config = _config(database_url, monkeypatch)
+    command.upgrade(config, "20260929_0005")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        _seed_0005(connection)
+    engine.dispose()
+    command.upgrade(config, "20261001_0006")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        before = {table: connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all()
+                  for table in ("colleges", "users", "items", "claims")}
+    engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261002_0007"
+        for table, rows in before.items():
+            assert connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all() == rows
+        assert connection.execute(text("SELECT COUNT(*) FROM notifications")).scalar_one() == 0  # no backfill
+        columns = {c["name"] for c in inspect(connection).get_columns("notifications")}
+        assert columns == {"id", "college_id", "recipient_user_id", "type", "title", "message", "related_item_id",
+                           "related_claim_id", "dedupe_key", "is_read", "created_at", "read_at"}
+        fks = {fk["name"] for fk in inspect(connection).get_foreign_keys("notifications")}
+        assert {"fk_notifications_recipient_same_college", "fk_notifications_item_same_college",
+                "fk_notifications_claim_same_college", "fk_notifications_college_id"} <= fks
+        uniques = {u["name"] for u in inspect(connection).get_unique_constraints("notifications")}
+        assert "uq_notifications_recipient_dedupe" in uniques
+        assert "uq_claims_id_college_id" in {u["name"] for u in inspect(connection).get_unique_constraints("claims")}
+        indexes = {ix["name"] for ix in inspect(connection).get_indexes("notifications")}
+        assert {"ix_notifications_recipient_read_created", "ix_notifications_college_id"} <= indexes
+    engine.dispose()
+
+
+def test_0007_downgrade_and_reapply(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'notifications-roundtrip.db').as_posix()}"
+    config = _config(database_url, monkeypatch)
+    command.upgrade(config, "20260929_0005")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        _seed_0005(connection)
+    engine.dispose()
+    command.upgrade(config, "head")
+    command.downgrade(config, "20261001_0006")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert "notifications" not in inspect(connection).get_table_names()
+        assert "uq_claims_id_college_id" not in {u["name"] for u in inspect(connection).get_unique_constraints("claims")}
+        assert connection.execute(text("SELECT COUNT(*) FROM claims")).scalar_one() == 2
+    engine.dispose()
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert "notifications" in inspect(connection).get_table_names()
+    engine.dispose()
