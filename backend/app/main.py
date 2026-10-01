@@ -35,6 +35,34 @@ app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins, allow
 app.mount("/uploads", StaticFiles(directory=settings.upload_dir), name="uploads")
 
 
+class NoStoreApiResponses:
+    """Adds `Cache-Control: no-store` to every /api/* response (private, per-user, per-college data).
+
+    Plain ASGI rather than BaseHTTPMiddleware so bodies, status codes and BackgroundTasks are untouched.
+    /uploads and /health keep their existing headers.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].startswith("/api/"):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_no_store(message):
+            if message["type"] == "http.response.start":
+                headers = [(name, value) for name, value in message.get("headers", []) if name.lower() != b"cache-control"]
+                message = {**message, "headers": [*headers, (b"cache-control", b"no-store")]}
+            await send(message)
+
+        await self.app(scope, receive, send_no_store)
+
+
+# Added last, so it is the outermost middleware: CORS preflights and error responses on /api/* get it too.
+app.add_middleware(NoStoreApiResponses)
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_error_without_inputs(_request, exc: RequestValidationError):
     """Pydantic errors can include rejected input values; omit them from all API errors."""

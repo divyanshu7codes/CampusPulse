@@ -560,3 +560,51 @@ def test_lost_found_to_verified_resolution_end_to_end():
     assert reviewed.status_code == 200
     assert reviewed.json()["reviewed_by_id"] == found_owner["id"]
     assert client.get("/api/items", headers=auth(found_owner_token)).json()[0]["status"] == "resolved"
+
+
+# --- HTTP caching: private API data must never be stored (PWA groundwork) -----------------------
+
+def test_public_api_responses_are_never_stored():
+    colleges = client.get("/api/colleges")
+    assert colleges.status_code == 200 and colleges.json()[0]["slug"] == "test-college"
+    assert colleges.headers["cache-control"] == "no-store"
+    failed_login = client.post("/api/auth/login", json={"email": "nobody@campus.edu", "password": "wrong-password-1"})
+    assert failed_login.status_code == 401 and failed_login.headers["cache-control"] == "no-store"
+    invalid = client.post("/api/auth/register", json={"email": "not-an-email"})
+    assert invalid.status_code == 422 and invalid.headers["cache-control"] == "no-store"
+    guest = client.get("/api/items")
+    assert guest.status_code == 401 and guest.headers["cache-control"] == "no-store"
+
+
+def test_private_api_responses_are_never_stored():
+    owner_token, owner = register("Cache Owner", "cache-owner@campus.edu")
+    report = found_item(owner_token)
+    headers = auth(owner_token)
+    for path in ("/api/auth/me", "/api/items", f"/api/items/{report['id']}", f"/api/items/{report['id']}/matches",
+                 f"/api/items/{report['id']}/image-analysis", "/api/claims", "/api/notifications",
+                 "/api/notifications/unread-count", "/api/stats"):
+        response = client.get(path, headers=headers)
+        assert response.status_code == 200, (path, response.text)
+        assert response.headers["cache-control"] == "no-store", path
+        assert response.headers["content-type"] == "application/json"
+    assert client.get("/api/auth/me", headers=headers).json()["id"] == owner["id"]  # bodies unchanged
+    created = client.post("/api/items", headers=headers, json={**{k: report[k] for k in ("title", "description", "category",
+                          "location_name", "latitude", "longitude", "occurred_at")}, "status": "lost"})
+    assert created.status_code == 201 and created.headers["cache-control"] == "no-store"
+    preflight = client.options("/api/items", headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET",
+                                                     "Access-Control-Request-Headers": "authorization"})
+    assert preflight.status_code == 200 and preflight.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert preflight.headers["cache-control"] == "no-store"
+
+
+def test_health_and_uploads_keep_their_existing_caching_headers():
+    health = client.get("/health")
+    assert health.status_code == 200 and "cache-control" not in health.headers
+    owner_token, _ = register("Upload Owner", "upload-owner@campus.edu")
+    report = found_item(owner_token, question=None, answer=None)
+    uploaded = client.post(f"/api/items/{report['id']}/image", headers=auth(owner_token),
+                           files={"image": ("photo.png", _png("green"), "image/png")})
+    assert uploaded.status_code == 200 and uploaded.headers["cache-control"] == "no-store"
+    photo = client.get(uploaded.json()["image_path"])
+    assert photo.status_code == 200 and photo.headers["content-type"] == "image/jpeg"
+    assert "cache-control" not in photo.headers and "etag" in photo.headers  # StaticFiles behaviour unchanged
