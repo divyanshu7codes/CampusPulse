@@ -1,0 +1,92 @@
+/* ===== CampusPulse design tokens ===================================== */
+:root {
+  /* Brand: forest green, refined from the original #214d3a */
+  --forest-950: #0f2a1f;
+  --forest-900: #143628;
+  --forest-800: #1b4432;
+  --forest-700: #1f4d3a;
+  --forest-600: #2a6149;
+  --forest-500: #3d7a5c;
+  --pulse: #9fd6a8;                 /* light signal green used in the mark and the match line */
+
+  /* Sage */
+  --sage-600: #5f7d52;
+  --sage-500: #7e9c6f;
+  --sage-300: #b7c9ac;
+  --sage-200: #d3e0cb;
+  --sage-100: #e6eee1;
+  --sage-50:  #f1f5ee;
+
+  /* Warm neutrals (green-grey, not cream) */
+  --paper:     #f6f7f3;
+  --surface:   #ffffff;
+  --surface-2: #fafbf8;
+  --line:      #e2e6dd;
+  --line-strong: #cdd5c7;
+  --ink-900: #18221c;
+  --ink-700: #34403a;
+  --ink-600: #4b5850;
+  --ink-500: #5d6a62;               /* min body-text grey: ≥ 4.9:1 on paper */
+  --ink-400: #7c877f;               /* decorative / large text only */
+
+  /* Semantic */
+  --lost-700: #8a4f0e;  --lost-500: #c98530;  --lost-100: #fbefd9;  --lost-50: #fdf7ec;
+  --found-700: #1f5a3f; --found-500: #3d8a63; --found-100: #dfefe4;
+  --resolved-700: #46535e; --resolved-500: #7b8995; --resolved-100: #e7ebef;
+  --danger-700: #a3261c; --danger-100: #fbe8e5;
+  --warning-700: #85520a; --warning-100: #fcf0d8;
+  --info-700: #2e587f;  --info-100: #e4edf6;
+  --success-700: var(--found-700); --success-100: var(--found-100);
+
+  /* Roles */
+  --brand: var(--forest-700);
+  --brand-hover: var(--forest-800);
+  --brand-contrast: #ffffff;
+  --bg: var(--paper);
+  --text: var(--ink-900);
+  --text-muted: var(--ink-500);
+  --focus: #2f7d57;
+
+  /* Type */
+  --font-display: 'Manrope', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-text: 'DM Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --text-xs: 12px;
+  --text-sm: 13.5px;
+  --text-md: 15px;    /* base */
+  --text-lg: 17px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+  --text-3xl: 30px;
+  --text-4xl: clamp(30px, 4vw, 40px);
+  --text-display: clamp(36px, 4.8vw, 60px);
+  --leading-tight: 1.12;
+  --leading-snug: 1.3;
+  --leading-body: 1.6;
+
+  /* Space (4px base) */
+  --s-1: 4px;  --s-2: 8px;  --s-3: 12px; --s-4: 16px; --s-5: 20px; --s-6: 24px;
+  --s-8: 32px; --s-10: 40px; --s-12: 48px; --s-16: 64px; --s-20: 80px; --s-24: 96px;
+
+  /* Shape: 4 / 8 / 12 */
+  --r-sm: 4px;
+  --r-md: 8px;
+  --r-lg: 12px;
+  --r-pill: 999px;
+
+  /* Elevation (green-tinted, two levels + overlay) */
+  --shadow-1: 0 1px 2px rgba(20, 54, 40, 0.06), 0 1px 1px rgba(20, 54, 40, 0.04);
+  --shadow-2: 0 2px 4px rgba(20, 54, 40, 0.05), 0 10px 28px -10px rgba(20, 54, 40, 0.20);
+  --shadow-overlay: 0 24px 64px -16px rgba(15, 42, 31, 0.35);
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur: 200ms;
+
+  --nav-h: 64px;
+  --container: 1180px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --dur-fast: 0ms; --dur: 0ms; }
+}

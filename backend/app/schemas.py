@@ -1,0 +1,158 @@
+from datetime import datetime
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr, model_validator
+
+
+class RegisterIn(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+    # The college being joined. Membership is proven by its email-domain/join-code policy.
+    college_id: int
+    join_code: SecretStr | None = Field(default=None, max_length=128)
+
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class CollegePublic(BaseModel):
+    """Registration options for one college. Never includes the join-code hash."""
+    id: int
+    slug: str
+    name: str
+    email_domains: list[str]
+    requires_email_domain: bool
+    requires_join_code: bool
+    accepts_join_code: bool
+
+
+class CollegeOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    slug: str
+    name: str
+    center_latitude: float
+    center_longitude: float
+
+
+class UserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    name: str
+    email: EmailStr
+    is_admin: bool
+    college_id: int
+    college: CollegeOut
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserOut
+
+
+class ItemCreate(BaseModel):
+    status: str
+    title: str = Field(min_length=3, max_length=160)
+    description: str = Field(default="", max_length=2000)
+    category: str = Field(min_length=2, max_length=80)
+    location_name: str = Field(min_length=2, max_length=160)
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    occurred_at: datetime
+    verification_question: str | None = Field(default=None, min_length=5, max_length=500)
+    verification_answer: SecretStr | None = Field(default=None, min_length=2, max_length=500)
+
+    @model_validator(mode="after")
+    def require_question_and_answer_together(self):
+        question = (self.verification_question or "").strip()
+        answer = self.verification_answer.get_secret_value().strip() if self.verification_answer else ""
+        if bool(question) != bool(answer):
+            raise ValueError("Provide both a private verification question and answer, or leave both blank")
+        self.verification_question = question or None
+        return self
+
+
+class ItemOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    college_id: int
+    owner_id: int
+    status: str
+    title: str
+    description: str
+    category: str
+    location_name: str
+    latitude: float
+    longitude: float
+    occurred_at: datetime
+    image_path: str | None
+    image_metadata: dict
+    created_at: datetime
+
+
+class MatchOut(BaseModel):
+    item: ItemOut
+    score: float
+    distance_meters: float
+    time_difference_hours: float
+    signals: dict[str, float | None]
+    weights: dict[str, float]
+    confidence: Literal["high", "medium", "low"]
+
+
+class ClaimCreate(BaseModel):
+    message: str = Field(min_length=5, max_length=1500)
+    verification_answer: SecretStr | None = Field(default=None, min_length=2, max_length=500)
+
+
+class ClaimOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    college_id: int
+    item_id: int
+    claimant_id: int
+    message: str
+    status: str
+    verification_passed: bool | None
+    created_at: datetime
+    reviewed_by_id: int | None
+    reviewed_at: datetime | None
+    claimant_name: str | None = None
+    claimant_email: EmailStr | None = None
+    item: ItemOut | None = None
+
+
+class ClaimReceipt(BaseModel):
+    id: int
+    item_id: int
+    status: str
+    verification_passed: bool | None
+    created_at: datetime
+
+
+class ClaimQuestionOut(BaseModel):
+    question: str | None
+    required: bool
+
+
+class ClaimReview(BaseModel):
+    status: Literal["approved", "rejected"]
+
+
+class CollegeStats(BaseModel):
+    reports: int
+    open_lost: int
+    open_found: int
+    returned: int
+
+
+class DashboardOut(BaseModel):
+    college: CollegeOut
+    reports: int
+    open_lost: int
+    open_found: int
+    pending_claims: int
+    recent_reports: list[ItemOut]

@@ -1,0 +1,306 @@
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+import importlib.util
+import pytest
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateIndex, CreateTable
+
+from app.config import settings
+from app.models import Item
+
+
+def _load_initial_migration():
+    migration_path = Path(__file__).parents[1] / "migrations" / "versions" / "20260929_0001_initial.py"
+    spec = importlib.util.spec_from_file_location("campuspulse_initial_migration", migration_path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    return migration
+
+
+def test_fresh_postgis_tiger_relations_are_not_application_tables(monkeypatch):
+    migration = _load_initial_migration()
+    tiger_relations = [
+        "addr", "addrfeat", "bg", "county", "county_lookup", "county_sub_lookup",
+        "direction_lookup", "edges", "faces", "featnames", "geocode_settings", "layer",
+        "loader_lookuptables", "pagc_gaz", "pagc_lex", "pagc_rules", "place",
+        "place_lookup", "secondary_unit_lookup", "state", "state_lookup", "street_type_lookup",
+        "tabblock", "tabblock20", "topology", "tract", "zcta5", "zip_lookup",
+        "zip_state", "zip_state_base",
+    ]
+    inspector = Mock()
+    inspector.default_schema_name = "public"
+    inspector.get_table_names.return_value = [*tiger_relations, "spatial_ref_sys", "alembic_version"]
+    bind = Mock()
+    bind.dialect = SimpleNamespace(name="postgresql")
+    monkeypatch.setattr(migration, "_postgres_relation_diagnostics", lambda *_: [
+        {
+            "schema_name": "topology" if name == "topology" else "tiger",
+            "relation_name": name,
+            "extensions": ["postgis_topology" if name == "topology" else "postgis_tiger_geocoder"],
+        }
+        for name in tiger_relations
+    ] + [{"schema_name": "public", "relation_name": "spatial_ref_sys", "extensions": ["postgis"]}])
+
+    assert migration._application_tables(inspector, bind) == set()
+
+
+def test_postgresql_relation_diagnostics_match_search_path_visibility():
+    migration = _load_initial_migration()
+    bind = Mock()
+    bind.execute.return_value.mappings.return_value = []
+
+    assert migration._postgres_relation_diagnostics(bind) == []
+    diagnostic_sql = str(bind.execute.call_args.args[0])
+    assert "pg_catalog.pg_table_is_visible(relation.oid)" in diagnostic_sql
+    assert "relation.relpersistence <> 't'" in diagnostic_sql
+    assert ":schema" not in diagnostic_sql
+
+
+def test_spatial_ref_sys_extension_table_is_not_an_application_table(monkeypatch):
+    migration = _load_initial_migration()
+    inspector = Mock()
+    inspector.default_schema_name = "public"
+    inspector.get_table_names.return_value = ["spatial_ref_sys"]
+    bind = Mock()
+    bind.dialect = SimpleNamespace(name="postgresql")
+    monkeypatch.setattr(migration, "_postgres_relation_diagnostics", lambda *_: [
+        {"relation_name": "spatial_ref_sys", "extensions": ["postgis:e"]}
+    ])
+
+    assert migration._application_tables(inspector, bind) == set()
+
+
+def test_unrelated_postgresql_table_still_trips_schema_guard():
+    migration = _load_initial_migration()
+    inspector = Mock()
+    inspector.default_schema_name = "public"
+    bind = Mock()
+    bind.dialect = SimpleNamespace(name="postgresql")
+    bind.execute.return_value.mappings.return_value = [{
+        "schema_name": "public", "relation_name": "unrelated_data", "relkind": "r", "extensions": []
+    }]
+
+    with pytest.raises(RuntimeError, match="unrelated_data"):
+        migration._ensure_no_unrelated_tables({"unrelated_data"}, bind, inspector)
+
+
+def test_postgresql_item_ddl_compiles_with_geography_and_vector_indexes():
+    dialect = postgresql.dialect()
+    table_ddl = str(CreateTable(Item.__table__).compile(dialect=dialect))
+    assert "location geography(POINT, 4326)" in table_ddl
+    assert "embedding VECTOR(512)" in table_ddl
+    assert "text_embedding VECTOR(512)" in table_ddl
+
+    indexes = {index.name: str(CreateIndex(index).compile(dialect=dialect))
+               for index in Item.__table__.indexes if index.name and "hnsw" in index.name}
+    assert "USING hnsw (embedding vector_cosine_ops)" in indexes["ix_items_embedding_hnsw"]
+    assert "USING hnsw (text_embedding vector_cosine_ops)" in indexes["ix_items_text_embedding_hnsw"]
+
+
+def test_fresh_database_upgrade_to_head_creates_application_tables(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'fresh-head.db').as_posix()}"
+    monkeypatch.setattr(settings, "database_url", database_url)
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    config.set_main_option("script_location", str(Path(__file__).parents[1] / "migrations"))
+
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        table_names = set(inspect(connection).get_table_names())
+        assert {"users", "items", "claims", "match_feedback"}.issubset(table_names)
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261001_0006"
+        item_columns = {column["name"] for column in inspect(connection).get_columns("items")}
+        assert {"text_embedding", "location", "image_embedding_provider", "text_embedding_provider"}.issubset(item_columns)
+    engine.dispose()
+
+
+def test_upgrade_adopts_pre_alembic_database_and_erases_legacy_answer(tmp_path, monkeypatch):
+    database_path = tmp_path / "legacy.db"
+    database_url = f"sqlite:///{database_path.as_posix()}"
+    monkeypatch.setattr(settings, "database_url", database_url)
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    config.set_main_option("script_location", str(Path(__file__).parents[1] / "migrations"))
+
+    # Create the old schema, write a retained pending claim, then simulate the
+    # old app's create_all database by removing Alembic's revision marker.
+    command.upgrade(config, "20260929_0001")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO users (id,name,email,password_hash,is_admin,created_at) VALUES (1,'Owner','owner@example.test','x',0,'2025-01-01')"))
+        connection.execute(text("INSERT INTO users (id,name,email,password_hash,is_admin,created_at) VALUES (2,'Claimant','claimant@example.test','x',0,'2025-01-01')"))
+        connection.execute(text("INSERT INTO items (id,owner_id,status,title,description,category,location_name,latitude,longitude,occurred_at,image_path,image_metadata,embedding,created_at) VALUES (1,1,'found','Wallet','','Other','Library',0,0,'2025-01-01',NULL,'{\"provider\":\"clip\",\"model\":\"test-model\"}','[1.0]','2025-01-01')"))
+        connection.execute(text("INSERT INTO claims (id,item_id,claimant_id,message,verification_answer,status,created_at) VALUES (1,1,2,'I lost it','legacy plaintext','pending','2025-01-01')"))
+        connection.execute(text("DROP TABLE alembic_version"))
+    engine.dispose()
+
+    command.upgrade(config, "head")
+    migrated = create_engine(database_url)
+    with migrated.connect() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("claims")}
+        assert "verification_answer" not in columns
+        assert {"verification_passed", "reviewed_by_id", "reviewed_at"}.issubset(columns)
+        claim = connection.execute(text("SELECT id,status,verification_passed FROM claims WHERE id=1")).one()
+        item = connection.execute(text("SELECT verification_question,verification_answer_hash FROM items WHERE id=1")).one()
+        item_columns = {column["name"] for column in inspect(connection).get_columns("items")}
+        assert {"text_embedding", "location", "image_embedding_provider", "text_embedding_provider"}.issubset(item_columns)
+        assert claim.id == 1 and claim.status == "pending" and claim.verification_passed is None
+        assert item.verification_question is None and item.verification_answer_hash is None
+        providers = connection.execute(text("SELECT image_embedding_provider,text_embedding_provider FROM items WHERE id=1")).one()
+        assert providers.image_embedding_provider == "clip:test-model"
+        assert providers.text_embedding_provider is None
+    migrated.dispose()
+
+
+def test_sqlite_matching_migrations_can_downgrade_and_reapply(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'roundtrip.db').as_posix()}"
+    monkeypatch.setattr(settings, "database_url", database_url)
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    config.set_main_option("script_location", str(Path(__file__).parents[1] / "migrations"))
+
+    command.upgrade(config, "head")
+    command.downgrade(config, "20260929_0003")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("items")}
+        assert "text_embedding" in columns
+        assert "location" not in columns
+        assert "image_embedding_provider" not in columns
+    engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("items")}
+        assert {"text_embedding", "location", "image_embedding_provider", "text_embedding_provider"}.issubset(columns)
+    engine.dispose()
+
+
+def test_adopted_pre_alembic_data_survives_downgrade_to_base(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'adopted.db').as_posix()}"
+    monkeypatch.setattr(settings, "database_url", database_url)
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    config.set_main_option("script_location", str(Path(__file__).parents[1] / "migrations"))
+
+    command.upgrade(config, "20260929_0001")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO users (id,name,email,password_hash,is_admin,created_at) VALUES (1,'Demo','demo@example.invalid','x',0,'2025-01-01')"))
+        connection.execute(text("INSERT INTO items (id,owner_id,status,title,description,category,location_name,latitude,longitude,occurred_at,image_path,image_metadata,embedding,created_at) VALUES (1,1,'found','Demo item','','Other','Library',0,0,'2025-01-01',NULL,'{}',NULL,'2025-01-01')"))
+        connection.execute(text("DROP TABLE alembic_version"))
+    engine.dispose()
+
+    command.upgrade(config, "head")
+    command.downgrade(config, "base")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT title FROM items WHERE id=1")).scalar_one() == "Demo item"
+        assert connection.execute(text("SELECT email FROM users WHERE id=1")).scalar_one() == "demo@example.invalid"
+        assert "campuspulse_schema_adoption" in inspect(connection).get_table_names()
+        assert {"users", "items", "claims", "match_feedback"}.issubset(inspect(connection).get_table_names())
+    engine.dispose()
+
+
+def _config(database_url, monkeypatch):
+    monkeypatch.setattr(settings, "database_url", database_url)
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    config.set_main_option("script_location", str(Path(__file__).parents[1] / "migrations"))
+    return config
+
+
+def _seed_0005(connection):
+    """Rows shaped like the live 0005 schema: photos, vectors, resolved item, reviewed claims."""
+    connection.execute(text("INSERT INTO users (id,name,email,password_hash,is_admin,created_at) VALUES "
+                            "(1,'Owner','owner@example.test','x',0,'2025-01-01'),(2,'Claimant','claimant@example.test','x',0,'2025-01-01')"))
+    connection.execute(text("INSERT INTO items (id,owner_id,status,title,description,category,location_name,latitude,longitude,occurred_at,"
+                            "image_path,image_metadata,embedding,text_embedding,image_embedding_provider,text_embedding_provider,"
+                            "verification_question,verification_answer_hash,created_at) VALUES "
+                            "(1,1,'resolved','Wallet','brown','Other','Library',1.5,2.5,'2025-01-01','/uploads/a.jpg','{\"provider\":\"offline-visual-v1\"}',"
+                            "'[0.1, 0.2]','[0.3, 0.4]','offline-visual-v1','offline-visual-v1','Colour?','$hash$','2025-01-01'),"
+                            "(2,2,'lost','Keys','','Keys','Gym',1.5,2.5,'2025-01-02',NULL,'{}',NULL,NULL,NULL,NULL,NULL,NULL,'2025-01-02')"))
+    connection.execute(text("INSERT INTO claims (id,item_id,claimant_id,message,status,created_at,verification_passed,reviewed_by_id,reviewed_at) VALUES "
+                            "(1,1,2,'mine','approved','2025-01-03',1,1,'2025-01-04'),(2,1,2,'again','rejected','2025-01-03',0,NULL,NULL)"))
+
+
+def test_0006_backfills_existing_rows_into_one_closed_default_college(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'tenancy.db').as_posix()}"
+    config = _config(database_url, monkeypatch)
+    command.upgrade(config, "20260929_0005")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        _seed_0005(connection)
+        before_items = connection.execute(text("SELECT * FROM items ORDER BY id")).mappings().all()
+        before_claims = connection.execute(text("SELECT * FROM claims ORDER BY id")).mappings().all()
+    engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        colleges = connection.execute(text("SELECT id,slug,name,membership_policy,allowed_email_domains,join_code_hash,"
+                                           "center_latitude,center_longitude,is_active FROM colleges")).mappings().all()
+        assert len(colleges) == 1
+        college = colleges[0]
+        assert (college["slug"], college["name"], college["membership_policy"]) == ("default", "Default College", "closed")
+        assert college["allowed_email_domains"] in ("[]", []) and college["join_code_hash"] is None
+        assert (college["center_latitude"], college["center_longitude"]) == (settings.campus_lat, settings.campus_lng)
+        for table in ("users", "items", "claims"):
+            assert connection.execute(text(f"SELECT COUNT(*) FROM {table} WHERE college_id IS NOT :id"), {"id": college["id"]}).scalar_one() == 0
+            column = next(c for c in inspect(connection).get_columns(table) if c["name"] == "college_id")
+            assert column["nullable"] is False
+        after_items = connection.execute(text("SELECT * FROM items ORDER BY id")).mappings().all()
+        after_claims = connection.execute(text("SELECT * FROM claims ORDER BY id")).mappings().all()
+        # Every pre-existing value (photos, vectors, providers, statuses, hashes, reviews) is unchanged.
+        assert [{k: v for k, v in row.items() if k != "college_id"} for row in after_items] == [dict(row) for row in before_items]
+        assert [{k: v for k, v in row.items() if k != "college_id"} for row in after_claims] == [dict(row) for row in before_claims]
+        fks = {fk["name"] for fk in inspect(connection).get_foreign_keys("claims")}
+        assert {"fk_claims_college_id", "fk_claims_item_same_college", "fk_claims_claimant_same_college",
+                "fk_claims_reviewer_same_college"}.issubset(fks)
+        assert "ix_items_college_id_status" in {ix["name"] for ix in inspect(connection).get_indexes("items")}
+    engine.dispose()
+
+
+def test_0006_on_fresh_database_creates_no_guessed_college(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'fresh-tenancy.db').as_posix()}"
+    command.upgrade(_config(database_url, monkeypatch), "head")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT COUNT(*) FROM colleges")).scalar_one() == 0
+    engine.dispose()
+
+
+def test_0006_downgrade_preserves_rows_and_refuses_to_merge_colleges(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'downgrade.db').as_posix()}"
+    config = _config(database_url, monkeypatch)
+    command.upgrade(config, "20260929_0005")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        _seed_0005(connection)
+    engine.dispose()
+    command.upgrade(config, "head")
+
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO colleges (slug,name,membership_policy,allowed_email_domains,center_latitude,center_longitude,is_active,created_at) "
+                                "VALUES ('second','Second College','closed','[]',0,0,1,'2025-01-01')"))
+    engine.dispose()
+    with pytest.raises(RuntimeError, match="more than one college"):
+        command.downgrade(config, "20260929_0005")
+
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261001_0006"
+        connection.execute(text("DELETE FROM colleges WHERE slug = 'second'"))
+    engine.dispose()
+    command.downgrade(config, "20260929_0005")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert "colleges" not in inspect(connection).get_table_names()
+        assert connection.execute(text("SELECT COUNT(*) FROM items")).scalar_one() == 2
+        assert connection.execute(text("SELECT COUNT(*) FROM claims")).scalar_one() == 2
+        assert "college_id" not in {c["name"] for c in inspect(connection).get_columns("items")}
+    engine.dispose()
+    command.upgrade(config, "head")  # and it re-applies cleanly

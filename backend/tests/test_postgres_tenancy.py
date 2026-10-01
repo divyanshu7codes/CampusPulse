@@ -1,0 +1,162 @@
+"""PostgreSQL/PostGIS/pgvector tenancy checks.
+
+Skipped unless TEST_POSTGRES_ADMIN_URL is set, e.g.
+    postgresql+psycopg://campus:<password>@localhost:5432/postgres
+
+Each run creates a throwaway database named ``campuspulse_test_<random>`` and
+drops only that database afterwards. It never connects to or changes the
+application database.
+"""
+import os
+from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from PIL import Image
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
+
+from app.config import settings
+
+ADMIN_URL = os.environ.get("TEST_POSTGRES_ADMIN_URL")
+pytestmark = pytest.mark.skipif(not ADMIN_URL, reason="TEST_POSTGRES_ADMIN_URL not set")
+TEST_PREFIX = "campuspulse_test_"
+
+
+@pytest.fixture
+def pg_url(monkeypatch):
+    name = f"{TEST_PREFIX}{uuid4().hex[:12]}"
+    admin = create_engine(ADMIN_URL, isolation_level="AUTOCOMMIT")
+    with admin.connect() as connection:
+        connection.execute(text(f'CREATE DATABASE "{name}"'))
+    url = make_url(ADMIN_URL).set(database=name).render_as_string(hide_password=False)
+    monkeypatch.setattr(settings, "database_url", url)
+    try:
+        yield url
+    finally:
+        assert name.startswith(TEST_PREFIX)  # never drop anything but the disposable test database
+        with admin.connect() as connection:
+            connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        admin.dispose()
+
+
+def _alembic(url):
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    config.set_main_option("script_location", str(Path(__file__).parents[1] / "migrations"))
+    return config
+
+
+def _vector(seed: float) -> str:
+    return "[" + ",".join(str(seed) for _ in range(512)) + "]"
+
+
+def test_postgres_0006_backfill_constraints_and_data_preservation(pg_url):
+    config = _alembic(pg_url)
+    command.upgrade(config, "20260929_0005")
+    engine = create_engine(pg_url)
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO users (id,name,email,password_hash,is_admin,created_at) VALUES "
+                                "(1,'Owner','o@example.test','x',false,now()),(2,'Claimant','c@example.test','x',false,now())"))
+        connection.execute(text(
+            "INSERT INTO items (id,owner_id,status,title,description,category,location_name,latitude,longitude,location,occurred_at,"
+            "image_path,image_metadata,embedding,text_embedding,image_embedding_provider,text_embedding_provider,created_at) VALUES "
+            "(1,1,'found','Wallet','','Other','Library',28.6,77.2,ST_SetSRID(ST_MakePoint(77.2,28.6),4326)::geography,now(),"
+            f"'/uploads/a.jpg','{{}}',CAST('{_vector(0.1)}' AS vector),CAST('{_vector(0.2)}' AS vector),'offline-visual-v1','offline-visual-v1',now())"))
+        connection.execute(text("INSERT INTO claims (id,item_id,claimant_id,message,status,created_at,verification_passed,reviewed_by_id,reviewed_at) "
+                                "VALUES (1,1,2,'mine','approved',now(),true,1,now())"))
+        before = connection.execute(text("SELECT embedding::text, text_embedding::text, ST_AsText(location::geometry), image_path, status::text FROM items")).one()
+    engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = create_engine(pg_url)
+    with engine.begin() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261001_0006"
+        assert connection.execute(text("SELECT slug, membership_policy FROM colleges")).all() == [("default", "closed")]
+        for table in ("users", "items", "claims"):
+            assert connection.execute(text(f"SELECT COUNT(*) FROM {table} WHERE college_id IS NULL")).scalar_one() == 0
+        after = connection.execute(text("SELECT embedding::text, text_embedding::text, ST_AsText(location::geometry), image_path, status::text FROM items")).one()
+        assert after == before
+        indexes = {ix["name"] for ix in inspect(connection).get_indexes("items")}
+        assert {"ix_items_embedding_hnsw", "ix_items_text_embedding_hnsw", "ix_items_location", "ix_items_college_id_status"} <= indexes
+        connection.execute(text("INSERT INTO colleges (slug,name,membership_policy,allowed_email_domains,center_latitude,center_longitude,is_active,created_at) "
+                                "VALUES ('other','Other College','closed','[]',0,0,true,now())"))
+    # A claim row that mixes colleges is rejected by the composite foreign keys.
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            other = connection.execute(text("SELECT id FROM colleges WHERE slug='other'")).scalar_one()
+            connection.execute(text("INSERT INTO claims (item_id,claimant_id,college_id,message,status,created_at) "
+                                    "VALUES (1,2,:c,'forged','pending',now())"), {"c": other})
+    engine.dispose()
+
+
+def test_postgres_vector_and_spatial_matching_is_college_scoped(pg_url):
+    command.upgrade(_alembic(pg_url), "head")
+    from fastapi.testclient import TestClient
+    from app.db import get_db
+    from app.main import app
+    from app.models import College
+    from app.security import hash_join_code
+
+    engine = create_engine(pg_url)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    with Session() as db:
+        db.add_all([College(slug="alpha", name="Alpha", membership_policy="join_code", allowed_email_domains=[],
+                            join_code_hash=hash_join_code("ALPHA-CODE"), center_latitude=28.6, center_longitude=77.2),
+                    College(slug="beta", name="Beta", membership_policy="join_code", allowed_email_domains=[],
+                            join_code_hash=hash_join_code("BETA-CODE"), center_latitude=28.6, center_longitude=77.2)])
+        db.commit()
+        ids = {c.slug: c.id for c in db.query(College).all()}
+
+    def override():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    previous = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override
+    client = TestClient(app)
+    try:
+        def member(name, slug):
+            response = client.post("/api/auth/register", json={"name": name, "email": f"{name}@mail.example", "password": "safe-password-123",
+                                                                "college_id": ids[slug], "join_code": f"{slug.upper()}-CODE"})
+            assert response.status_code == 201, response.text
+            return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+        stream = BytesIO(); Image.new("RGB", (24, 24), "silver").save(stream, format="PNG")
+        photo = stream.getvalue()
+
+        def item(headers, status):
+            body = {"status": status, "title": "Silver laptop", "description": "metal laptop", "category": "Electronics",
+                    "location_name": "Library", "latitude": 28.6, "longitude": 77.2, "occurred_at": datetime.now(timezone.utc).isoformat()}
+            created = client.post("/api/items", headers=headers, json=body)
+            assert created.status_code == 201, created.text
+            assert client.post(f"/api/items/{created.json()['id']}/image", headers=headers,
+                               files={"image": ("p.png", photo, "image/png")}).status_code == 200
+            return created.json()
+
+        alpha, beta = member("alpha-user", "alpha"), member("beta-user", "beta")
+        alpha_lost = item(alpha, "lost")
+        alpha_found = item(alpha, "found")
+        beta_found = item(beta, "found")  # identical photo, text and location, different college
+
+        matches = client.get(f"/api/items/{alpha_lost['id']}/matches", headers=alpha)
+        assert matches.status_code == 200, matches.text
+        ids_found = [match["item"]["id"] for match in matches.json()]
+        assert alpha_found["id"] in ids_found and beta_found["id"] not in ids_found
+        assert matches.json()[0]["signals"]["image"] is not None  # pgvector path was used
+        assert client.get(f"/api/items/{alpha_lost['id']}/matches", headers=beta).status_code == 404
+        assert {i["id"] for i in client.get("/api/items", headers=beta).json()} == {beta_found["id"]}
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous
+        engine.dispose()

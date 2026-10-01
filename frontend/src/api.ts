@@ -1,0 +1,44 @@
+export const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+export type College = { id:number; slug:string; name:string; center_latitude:number; center_longitude:number }
+/** A college open for sign-up, with the hints the signup form shows. */
+export type CollegeOption = { id:number; slug:string; name:string; email_domains:string[]; requires_email_domain:boolean; requires_join_code:boolean; accepts_join_code:boolean }
+export type CollegeStats = { reports:number; open_lost:number; open_found:number; returned:number }
+export type Item = { id:number; college_id:number; owner_id:number; status:'lost'|'found'|'resolved'; title:string; description:string; category:string; location_name:string; latitude:number; longitude:number; occurred_at:string; image_path:string|null; image_metadata:Record<string,unknown>; created_at:string }
+export type Match = { item:Item; score:number; distance_meters:number; time_difference_hours:number; signals:Record<string,number|null>; weights:Record<string,number>; confidence:'high'|'medium'|'low' }
+export type ClaimQuestion = { question:string|null; required:boolean }
+export type ClaimReceipt = { id:number; item_id:number; status:'pending'|'approved'|'rejected'; verification_passed:boolean|null; created_at:string }
+export type ClaimRecord = ClaimReceipt & { college_id:number; claimant_id:number; message:string; reviewed_by_id:number|null; reviewed_at:string|null; claimant_name:string|null; claimant_email:string|null; item:Item|null }
+const token = () => localStorage.getItem('token') || ''
+async function request<T>(path:string, init:RequestInit={}):Promise<T> {
+  const headers = new Headers(init.headers)
+  if (token()) headers.set('Authorization', `Bearer ${token()}`)
+  if (init.body && !(init.body instanceof FormData)) headers.set('Content-Type','application/json')
+  const res = await fetch(`${API}${path}`, {...init, headers})
+  if (!res.ok) {
+    const data = await res.json().catch(()=>({}))
+    const detail = data.detail
+    const message = Array.isArray(detail)
+      ? detail.map((entry:any) => {
+          const location = Array.isArray(entry.loc) ? entry.loc.filter((part:any) => part !== 'body').join('.') : ''
+          return (location ? location + ': ' : '') + (entry.msg || 'Invalid value')
+        }).join('; ')
+      : typeof detail === 'string' ? detail : 'Request failed (' + res.status + ')'
+    throw new Error(message)
+  }
+  return res.json()
+}
+export const api = {
+  request,
+  colleges: () => request<CollegeOption[]>('/api/colleges'),
+  items: () => request<Item[]>('/api/items'),
+  item: (id:number) => request<Item>(`/api/items/${id}`),
+  stats: () => request<CollegeStats>('/api/stats'),
+  create: (data:unknown) => request<Item>('/api/items',{method:'POST',body:JSON.stringify(data)}),
+  upload: (id:number,file:File) => { const fd=new FormData(); fd.append('image',file); return request<Item>(`/api/items/${id}/image`,{method:'POST',body:fd}) },
+  matches: (id:number) => request<Match[]>(`/api/items/${id}/matches`),
+  claimQuestion: (id:number) => request<ClaimQuestion>(`/api/items/${id}/claim-question`),
+  claims: () => request<ClaimRecord[]>('/api/claims'),
+  claim: (id:number,data:{message:string;verification_answer?:string}) => request<ClaimReceipt>(`/api/items/${id}/claims`,{method:'POST',body:JSON.stringify(data)}),
+  review: (id:number,status:'approved'|'rejected') => request<ClaimRecord>(`/api/claims/${id}`,{method:'PATCH',body:JSON.stringify({status})}),
+  dashboard: () => request<any>('/api/dashboard'),
+}

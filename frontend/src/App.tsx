@@ -1,0 +1,83 @@
+import { ReactElement, useEffect, useRef } from 'react'
+import { Footer } from './components/layout/Footer'
+import { Navbar } from './components/layout/Navbar'
+import { ToastRegion } from './components/ui/Feedback'
+import { matchPath, useLocation } from './lib/router'
+import Admin from './pages/Admin'
+import Auth from './pages/Auth'
+import Browse from './pages/Browse'
+import ItemDetail from './pages/ItemDetail'
+import Landing from './pages/Landing'
+import MyActivity from './pages/MyActivity'
+import NotFound from './pages/NotFound'
+import Notifications from './pages/Notifications'
+import Report from './pages/Report'
+import { AppStateProvider, useApp } from './state/AppState'
+
+function resolveRoute(pathname: string): { title: string; element: ReactElement } {
+  const path = pathname.replace(/\/+$/, '') || '/'
+  if (path === '/') return { title: 'CampusPulse — Lost and found for your campus', element: <Landing /> }
+  if (path === '/browse') return { title: 'Browse reports', element: <Browse /> }
+  const item = matchPath('/items/:id', path)
+  if (item) return { title: 'Report', element: <ItemDetail key={item.id} id={item.id} /> }
+  if (path === '/report/lost') return { title: 'Report a lost item', element: <Report kind="lost" /> }
+  if (path === '/report/found') return { title: 'Report a found item', element: <Report kind="found" /> }
+  if (path === '/report') return { title: 'Report a lost item', element: <Report kind="lost" /> }
+  if (path === '/my') return { title: 'My activity', element: <MyActivity /> }
+  if (path === '/notifications') return { title: 'Activity', element: <Notifications /> }
+  if (path === '/admin') return { title: 'Admin dashboard', element: <Admin /> }
+  if (path === '/login') return { title: 'Sign in', element: <Auth mode="login" /> }
+  if (path === '/register') return { title: 'Create an account', element: <Auth mode="register" /> }
+  return { title: 'Page not found', element: <NotFound /> }
+}
+
+function Shell() {
+  const { pathname, hash } = useLocation()
+  const { findItem } = useApp()
+  const route = resolveRoute(pathname)
+  const main = useRef<HTMLElement>(null)
+  const firstRender = useRef(true)
+  const isAuth = pathname === '/login' || pathname === '/register'
+
+  // Page title (item pages use the item's name once it's known).
+  const itemMatch = matchPath('/items/:id', pathname)
+  const itemTitle = itemMatch ? findItem(Number(itemMatch.id))?.title : undefined
+  useEffect(() => {
+    const title = itemTitle ?? route.title
+    document.title = title.startsWith('CampusPulse') ? title : `${title} · CampusPulse`
+  }, [route.title, itemTitle])
+
+  // On navigation: scroll to the hash target if any, otherwise to the top, and
+  // move focus to <main> so screen readers announce the new page.
+  useEffect(() => {
+    if (firstRender.current) {
+      firstRender.current = false
+      if (hash) requestAnimationFrame(() => document.getElementById(hash.slice(1))?.scrollIntoView())
+      return
+    }
+    if (hash) {
+      requestAnimationFrame(() => document.getElementById(hash.slice(1))?.scrollIntoView({ behavior: 'smooth' }))
+      return
+    }
+    window.scrollTo(0, 0)
+    main.current?.focus({ preventScroll: true })
+  }, [pathname, hash])
+
+  return (
+    <div className={`app ${isAuth ? 'app-auth' : ''}`}>
+      <a className="skip-link" href="#main">Skip to content</a>
+      <Navbar />
+      <main id="main" ref={main} tabIndex={-1}>{route.element}</main>
+      {!isAuth && <Footer />}
+      <ToastRegion />
+    </div>
+  )
+}
+
+export default function App() {
+  return (
+    <AppStateProvider>
+      <Shell />
+    </AppStateProvider>
+  )
+}

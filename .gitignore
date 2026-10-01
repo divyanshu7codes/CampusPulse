@@ -1,0 +1,31 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+lostfound.db
+test_uploads/
+uploads/*
+!uploads/.gitkeep
+node_modules/
+.npm-cache/
+dist/
+.DS_Store
+
+# Local environment variants (keep the template)
+.env.*
+!.env.example
+
+# Database files and backups
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+outputs/
+
+# Local API upload folder (root uploads/.gitkeep stays tracked)
+backend/uploads/
+
+# Previous frontend, kept on disk only
+frontend_old/

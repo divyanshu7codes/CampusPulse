@@ -1,0 +1,299 @@
+from pathlib import Path
+from uuid import uuid4
+from datetime import datetime, timezone
+
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy import func, select, text, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.ai import get_image_provider, sanitize_uploaded_image
+from app.config import settings
+from app.db import Base, engine, get_db
+from app.matching import matches_for
+from app.models import Claim, ClaimStatus, College, Item, ItemStatus, MembershipPolicy, User
+from app.schemas import (ClaimCreate, ClaimOut, ClaimQuestionOut, ClaimReceipt, ClaimReview, CollegePublic, CollegeStats,
+                         DashboardOut, ItemCreate, ItemOut, LoginIn, MatchOut, RegisterIn, TokenOut, UserOut)
+from app.security import create_token, hash_password, hash_verification_answer, verify_password, verify_verification_answer
+from app.tenancy import (CODE_POLICIES, DOMAIN_POLICIES, claims_in_college, college_admin, current_member, ensure_same_college,
+                         get_claim_for_user, get_item_for_user, items_in_college, membership_allowed, registration_open)
+
+Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
+app = FastAPI(title="Campus Lost & Found AI", version="1.0.0", description="Campus item recovery with explainable multimodal matching.")
+app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+app.mount("/uploads", StaticFiles(directory=settings.upload_dir), name="uploads")
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_without_inputs(_request, exc: RequestValidationError):
+    """Pydantic errors can include rejected input values; omit them from all API errors."""
+    safe_errors = [{"loc": list(error.get("loc", ())), "msg": error.get("msg", "Invalid value"), "type": error.get("type", "value_error")} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": safe_errors})
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "ai_provider": settings.ai_provider, "offline_fallback": "offline-visual-v1", "database": engine.dialect.name}
+
+
+@app.get("/api/colleges", response_model=list[CollegePublic])
+def list_colleges(db: Session = Depends(get_db)):
+    """Colleges currently accepting sign-ups, with the hints the signup form needs."""
+    colleges = db.scalars(select(College).where(College.is_active.is_(True)).order_by(College.name)).all()
+    result = []
+    for college in colleges:
+        if not registration_open(college):
+            continue
+        policy = MembershipPolicy(college.membership_policy)
+        result.append({
+            "id": college.id, "slug": college.slug, "name": college.name,
+            "email_domains": list(college.allowed_email_domains or []) if policy in DOMAIN_POLICIES else [],
+            "requires_email_domain": policy in (MembershipPolicy.email_domain, MembershipPolicy.email_domain_and_join_code),
+            "requires_join_code": policy in (MembershipPolicy.join_code, MembershipPolicy.email_domain_and_join_code),
+            "accepts_join_code": policy in CODE_POLICIES and bool(college.join_code_hash),
+        })
+    return result
+
+
+@app.post("/api/auth/register", response_model=TokenOut, status_code=201)
+def register(payload: RegisterIn, db: Session = Depends(get_db)):
+    email = payload.email.lower()
+    college = db.get(College, payload.college_id)
+    if not college or not registration_open(college):
+        raise HTTPException(422, "Choose a college that is open for registration")
+    join_code = payload.join_code.get_secret_value() if payload.join_code else None
+    if not membership_allowed(college, email, join_code):
+        raise HTTPException(403, "Your email domain or join code is not accepted for this college")
+    if db.scalar(select(User).where(User.email == email)):
+        raise HTTPException(409, "An account with this email already exists")
+    user = User(name=payload.name.strip(), email=email, password_hash=hash_password(payload.password), college_id=college.id,
+                is_admin=bool(settings.admin_email and email == settings.admin_email.lower()))
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "An account with this email already exists")
+    db.refresh(user)
+    return {"access_token": create_token(user.id), "user": user}
+
+
+@app.post("/api/auth/login", response_model=TokenOut)
+def login(payload: LoginIn, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == payload.email.lower()))
+    if not user or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(401, "Email or password is incorrect")
+    return {"access_token": create_token(user.id), "user": user}
+
+
+
+
+@app.get("/api/auth/me", response_model=UserOut)
+def me(user: User = Depends(current_member)):
+    return user
+
+
+@app.get("/api/items", response_model=list[ItemOut])
+def list_items(status: str | None = None, category: str | None = None, db: Session = Depends(get_db), user: User = Depends(current_member)):
+    query = items_in_college(user).order_by(Item.created_at.desc())
+    if status:
+        if status not in ItemStatus.__members__: raise HTTPException(422, "status must be lost, found, or resolved")
+        query = query.where(Item.status == ItemStatus[status])
+    if category: query = query.where(func.lower(Item.category) == category.lower())
+    return db.scalars(query.limit(200)).all()
+
+
+@app.get("/api/items/{item_id}", response_model=ItemOut)
+def get_item(item_id: int, db: Session = Depends(get_db), user: User = Depends(current_member)):
+    return get_item_for_user(db, item_id, user)
+
+
+@app.get("/api/stats", response_model=CollegeStats)
+def college_stats(db: Session = Depends(get_db), user: User = Depends(current_member)):
+    def count(*conditions):
+        return db.scalar(select(func.count(Item.id)).where(Item.college_id == user.college_id, *conditions)) or 0
+    return {"reports": count(), "open_lost": count(Item.status == ItemStatus.lost),
+            "open_found": count(Item.status == ItemStatus.found), "returned": count(Item.status == ItemStatus.resolved)}
+
+
+@app.post("/api/items", response_model=ItemOut, status_code=201)
+def create_item(payload: ItemCreate, db: Session = Depends(get_db), user: User = Depends(current_member)):
+    if payload.status not in ("lost", "found"): raise HTTPException(422, "status must be lost or found")
+    answer = payload.verification_answer.get_secret_value() if payload.verification_answer else None
+    item_data = payload.model_dump(exclude={"status", "verification_question", "verification_answer"})
+    item = Item(
+        owner_id=user.id,
+        college_id=user.college_id,  # always the reporter's college, never a client value
+        status=ItemStatus(payload.status),
+        verification_question=payload.verification_question,
+        verification_answer_hash=hash_verification_answer(answer) if answer else None,
+        **item_data,
+    )
+    try:
+        provider = get_image_provider()
+        item.text_embedding = provider.embed_text(f"{item.title}. {item.category}. {item.description}")
+        item.text_embedding_provider = getattr(provider, "text_provider_id", None) or provider.provider_id
+    except Exception:
+        # Reports remain usable if an optional local model is unavailable.
+        item.text_embedding = None
+    db.add(item)
+    db.flush()
+    if db.bind.dialect.name == "postgresql":
+        db.execute(text("UPDATE items SET location = ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography WHERE id = :id"), {"lng": item.longitude, "lat": item.latitude, "id": item.id})
+    db.commit(); db.refresh(item)
+    return item
+
+
+@app.post("/api/items/{item_id}/image", response_model=ItemOut)
+async def upload_image(item_id: int, image: UploadFile = File(...), db: Session = Depends(get_db), user: User = Depends(current_member)):
+    item = get_item_for_user(db, item_id, user)
+    if item.owner_id != user.id and not user.is_admin: raise HTTPException(403, "Only the report owner can add its photo")
+    if image.content_type not in {"image/jpeg", "image/png", "image/webp"}: raise HTTPException(415, "Upload a JPG, PNG, or WebP image")
+    content = await image.read(8 * 1024 * 1024 + 1)
+    if len(content) > 8 * 1024 * 1024: raise HTTPException(413, "Image must be 8 MB or smaller")
+    try:
+        safe_content, storage_mime, image_metadata = sanitize_uploaded_image(content, image.content_type or "")
+        provider = get_image_provider()
+        vector, provider_metadata = provider.inspect(safe_content)
+        metadata = {**image_metadata, **provider_metadata}
+    except ValueError as exc:
+        raise HTTPException(422, "Could not read this image") from exc
+    except Exception as exc:
+        raise HTTPException(503, "Image analysis is temporarily unavailable") from exc
+    suffix = {"image/jpeg": ".jpg", "image/png": ".png"}[storage_mime]
+    filename = f"{uuid4().hex}{suffix}"
+    stored_path = Path(settings.upload_dir, filename)
+    stored_path.write_bytes(safe_content)
+    item.image_path = f"/uploads/{filename}"
+    item.embedding = vector
+    item.image_embedding_provider = provider_metadata.get("embedding_provider") or getattr(provider, "image_provider_id", None) or provider.provider_id
+    item.image_metadata = metadata
+    try:
+        db.commit(); db.refresh(item)
+    except Exception:
+        stored_path.unlink(missing_ok=True)
+        db.rollback()
+        raise
+    return item
+
+
+@app.get("/api/items/{item_id}/matches", response_model=list[MatchOut])
+def get_matches(item_id: int, db: Session = Depends(get_db), user: User = Depends(current_member)):
+    item = get_item_for_user(db, item_id, user)
+    matches = matches_for(db, item)
+    # Final defensive check: drop anything that is not in the requesting user's college.
+    safe = [match for match in matches if match["item"].college_id == user.college_id == item.college_id]
+    return [{**match, "item": ItemOut.model_validate(match["item"])} for match in safe]
+
+
+@app.get("/api/items/{item_id}/claim-question", response_model=ClaimQuestionOut)
+def get_claim_question(item_id: int, db: Session = Depends(get_db), user: User = Depends(current_member)):
+    item = get_item_for_user(db, item_id, user)
+    if item.status != ItemStatus.found: raise HTTPException(409, "This report is not open for claims")
+    if item.owner_id == user.id: raise HTTPException(403, "You cannot claim your own report")
+    return {"question": item.verification_question, "required": bool(item.verification_question and item.verification_answer_hash)}
+
+
+@app.post("/api/items/{item_id}/claims", response_model=ClaimReceipt, status_code=201)
+def create_claim(item_id: int, payload: ClaimCreate, db: Session = Depends(get_db), user: User = Depends(current_member)):
+    # Lock the found item before checking claims so concurrent submissions serialize on PostgreSQL.
+    item = get_item_for_user(db, item_id, user, for_update=True)
+    if item.owner_id == user.id: raise HTTPException(409, "You cannot claim your own report")
+    if item.status != ItemStatus.found: raise HTTPException(409, "This report is not open for claims")
+    active = db.scalar(select(Claim.id).where(Claim.item_id == item.id, Claim.claimant_id == user.id, Claim.status == ClaimStatus.pending))
+    if active: raise HTTPException(409, "You already have an active claim for this report")
+
+    submitted_answer = payload.verification_answer.get_secret_value().strip() if payload.verification_answer else ""
+    if item.verification_question and item.verification_answer_hash:
+        if not submitted_answer: raise HTTPException(422, "An answer to the private verification question is required")
+        failed_attempts = db.scalar(select(func.count(Claim.id)).where(
+            Claim.item_id == item.id, Claim.claimant_id == user.id, Claim.verification_passed.is_(False)
+        )) or 0
+        if failed_attempts >= 5: raise HTTPException(429, "Maximum verification attempts reached for this report")
+        verification_passed = verify_verification_answer(submitted_answer, item.verification_answer_hash)
+    else:
+        if submitted_answer: raise HTTPException(422, "This report has no private verification question")
+        verification_passed = None
+
+    claim = Claim(
+        item_id=item.id,
+        claimant_id=user.id,
+        college_id=item.college_id,  # equal to user.college_id: the item was loaded through the user's college scope
+        message=payload.message.strip(),
+        verification_passed=verification_passed,
+        status=ClaimStatus.rejected if verification_passed is False else ClaimStatus.pending,
+    )
+    db.add(claim)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "You already have an active claim for this report")
+    db.refresh(claim)
+    return claim
+
+
+@app.get("/api/claims", response_model=list[ClaimOut])
+def list_claims(db: Session = Depends(get_db), user: User = Depends(current_member)):
+    query = claims_in_college(user).join(Claim.item).where(Item.college_id == user.college_id).order_by(Claim.created_at.desc())
+    if not user.is_admin:
+        query = query.where((Claim.claimant_id == user.id) | (Item.owner_id == user.id))
+    claims = db.scalars(query.limit(200)).all()
+    result = []
+    for claim in claims:
+        ensure_same_college(user, claim, claim.item)
+        view = ClaimOut.model_validate(claim).model_dump()
+        if user.is_admin or claim.item.owner_id == user.id:
+            view.update({
+                "claimant_name": claim.claimant.name,
+                "claimant_email": claim.claimant.email,
+                "item": ItemOut.model_validate(claim.item).model_dump(),
+            })
+        result.append(view)
+    return result
+
+
+@app.patch("/api/claims/{claim_id}", response_model=ClaimOut)
+def review_claim(claim_id: int, payload: ClaimReview, db: Session = Depends(get_db), user: User = Depends(current_member)):
+    claim_ref = get_claim_for_user(db, claim_id, user)
+    item = get_item_for_user(db, claim_ref.item_id, user, for_update=True)
+    if item.owner_id != user.id and not user.is_admin: raise HTTPException(403, "Only the item owner or an admin can review this claim")
+    claim = get_claim_for_user(db, claim_id, user, for_update=True)
+    if claim.status != ClaimStatus.pending: raise HTTPException(409, "Only pending claims can be reviewed")
+    if item.status != ItemStatus.found: raise HTTPException(409, "This report is no longer open for claims")
+
+    reviewed_at = datetime.now(timezone.utc)
+    claim.status = ClaimStatus(payload.status)
+    claim.reviewed_by_id = user.id
+    claim.reviewed_at = reviewed_at
+    if payload.status == "approved":
+        item.status = ItemStatus.resolved
+        db.execute(update(Claim).where(
+            Claim.college_id == user.college_id,
+            Claim.item_id == item.id,
+            Claim.id != claim.id,
+            Claim.status == ClaimStatus.pending,
+        ).values(status=ClaimStatus.rejected, reviewed_by_id=user.id, reviewed_at=reviewed_at))
+    db.commit()
+    db.refresh(claim)
+    ensure_same_college(user, claim, item)
+    view = ClaimOut.model_validate(claim).model_dump()
+    view.update({"claimant_name": claim.claimant.name, "claimant_email": claim.claimant.email, "item": ItemOut.model_validate(item).model_dump()})
+    return view
+
+
+@app.get("/api/dashboard", response_model=DashboardOut)
+def dashboard(db: Session = Depends(get_db), admin: User = Depends(college_admin)):
+    def count_items(*conditions):
+        return db.scalar(select(func.count(Item.id)).where(Item.college_id == admin.college_id, *conditions)) or 0
+    return {"college": admin.college,
+            "reports": count_items(),
+            "open_lost": count_items(Item.status == ItemStatus.lost),
+            "open_found": count_items(Item.status == ItemStatus.found),
+            "pending_claims": db.scalar(select(func.count(Claim.id)).where(
+                Claim.college_id == admin.college_id, Claim.status == ClaimStatus.pending)) or 0,
+            "recent_reports": db.scalars(items_in_college(admin).order_by(Item.created_at.desc()).limit(8)).all()}
