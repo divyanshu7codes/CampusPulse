@@ -4,7 +4,9 @@ export type College = { id:number; slug:string; name:string; center_latitude:num
 export type CollegeOption = { id:number; slug:string; name:string; email_domains:string[]; requires_email_domain:boolean; requires_join_code:boolean; accepts_join_code:boolean }
 export type CollegeStats = { reports:number; open_lost:number; open_found:number; returned:number }
 export type Item = { id:number; college_id:number; owner_id:number; status:'lost'|'found'|'resolved'; title:string; description:string; category:string; location_name:string; latitude:number; longitude:number; occurred_at:string; image_path:string|null; image_metadata:Record<string,unknown>; created_at:string }
-export type Match = { item:Item; score:number; distance_meters:number; time_difference_hours:number; signals:Record<string,number|null>; weights:Record<string,number>; confidence:'high'|'medium'|'low' }
+export type Match = { item:Item; score:number; distance_meters:number; time_difference_hours:number; signals:Record<string,number|null>; weights:Record<string,number>; confidence:'high'|'medium'|'low'; evidence?:string[] }
+/** Owner/admin view of a photo analysis: safe derived details only (never raw text, codes or fingerprints). */
+export type ImageAnalysis = { item_id:number; status:'none'|'pending'|'done'|'failed'|'skipped'; analyzer_version:string|null; error_code:string|null; colors:{name:string; share:number}[]; labels:{kind:string; label:string; confidence:number}[]; text_terms:string[]; visible_text_found:boolean; identifier_count:number; sensitive_text_detected:boolean; text_cleared:boolean; updated_at:string|null }
 export type ClaimQuestion = { question:string|null; required:boolean }
 export type ClaimReceipt = { id:number; item_id:number; status:'pending'|'approved'|'rejected'; verification_passed:boolean|null; created_at:string }
 export type ClaimRecord = ClaimReceipt & { college_id:number; claimant_id:number; message:string; reviewed_by_id:number|null; reviewed_at:string|null; claimant_name:string|null; claimant_email:string|null; item:Item|null }
@@ -34,6 +36,9 @@ export const api = {
   request,
   colleges: () => request<CollegeOption[]>('/api/colleges'),
   items: () => request<Item[]>('/api/items'),
+  /** Server search: report text plus safe photo details (colours, labels, brand/model words). */
+  searchItems: (q:string) => request<Item[]>(`/api/items?q=${encodeURIComponent(q)}`),
+  imageAnalysis: (id:number) => request<ImageAnalysis>(`/api/items/${id}/image-analysis`),
   item: (id:number) => request<Item>(`/api/items/${id}`),
   stats: () => request<CollegeStats>('/api/stats'),
   create: (data:unknown) => request<Item>('/api/items',{method:'POST',body:JSON.stringify(data)}),

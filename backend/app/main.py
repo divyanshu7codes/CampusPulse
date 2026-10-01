@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select, text, update
@@ -17,10 +18,13 @@ from app.db import Base, engine, get_db
 from app.matching import matches_for
 from app.models import Claim, ClaimStatus, College, Item, ItemStatus, MembershipPolicy, User
 from app.schemas import (ClaimCreate, ClaimOut, ClaimQuestionOut, ClaimReceipt, ClaimReview, CollegePublic, CollegeStats,
-                         DashboardOut, ItemCreate, ItemOut, LoginIn, MatchOut, NotificationOut, ReadAllIn, ReadAllOut,
+                         DashboardOut, ImageAnalysisOut, ItemCreate, ItemOut, LoginIn, MatchOut, NotificationOut, ReadAllIn, ReadAllOut,
                          RegisterIn, TokenOut, UnreadCountOut, UserOut, VerificationConfirmIn, VerificationConfirmOut,
                          VerificationSendOut)
 from app import notifications, verification
+from app.vision import ImageIntelligenceService
+from app.vision import store as vision_store
+from app.vision.evidence import analyses_for, match_evidence
 from app.security import create_token, hash_password, hash_verification_answer, verify_password, verify_verification_answer
 from app.tenancy import (CODE_POLICIES, DOMAIN_POLICIES, claims_in_college, college_admin, current_member, ensure_same_college,
                          get_claim_for_user, get_item_for_user, items_in_college, membership_allowed, registration_open,
@@ -137,8 +141,11 @@ def confirm_verification_email(payload: VerificationConfirmIn, db: Session = Dep
 
 
 @app.get("/api/items", response_model=list[ItemOut])
-def list_items(status: str | None = None, category: str | None = None, db: Session = Depends(get_db), user: User = Depends(verified_member)):
+def list_items(status: str | None = None, category: str | None = None, q: str | None = Query(None, max_length=100),
+               db: Session = Depends(get_db), user: User = Depends(verified_member)):
     query = items_in_college(user).order_by(Item.created_at.desc())
+    if q and q.strip():
+        query = query.where(*vision_store.search_condition(q))
     if status:
         if status not in ItemStatus.__members__: raise HTTPException(422, "status must be lost, found, or resolved")
         query = query.where(Item.status == ItemStatus[status])
@@ -189,16 +196,18 @@ def create_item(payload: ItemCreate, db: Session = Depends(get_db), user: User =
 
 
 @app.post("/api/items/{item_id}/image", response_model=ItemOut)
-async def upload_image(item_id: int, image: UploadFile = File(...), db: Session = Depends(get_db), user: User = Depends(verified_member)):
+async def upload_image(item_id: int, background_tasks: BackgroundTasks, image: UploadFile = File(...),
+                       db: Session = Depends(get_db), user: User = Depends(verified_member)):
     item = get_item_for_user(db, item_id, user)
     if item.owner_id != user.id and not user.is_admin: raise HTTPException(403, "Only the report owner can add its photo")
     if image.content_type not in {"image/jpeg", "image/png", "image/webp"}: raise HTTPException(415, "Upload a JPG, PNG, or WebP image")
     content = await image.read(8 * 1024 * 1024 + 1)
     if len(content) > 8 * 1024 * 1024: raise HTTPException(413, "Image must be 8 MB or smaller")
     try:
-        safe_content, storage_mime, image_metadata = sanitize_uploaded_image(content, image.content_type or "")
-        provider = get_image_provider()
-        vector, provider_metadata = provider.inspect(safe_content)
+        # Cleaning and embedding are CPU-bound: run them in a worker thread, off the event loop.
+        safe_content, storage_mime, image_metadata = await run_in_threadpool(
+            sanitize_uploaded_image, content, image.content_type or "")
+        vector, provider_metadata, provider_id = await run_in_threadpool(ImageIntelligenceService.embed, safe_content)
         metadata = {**image_metadata, **provider_metadata}
     except ValueError as exc:
         raise HTTPException(422, "Could not read this image") from exc
@@ -210,8 +219,10 @@ async def upload_image(item_id: int, image: UploadFile = File(...), db: Session 
     stored_path.write_bytes(safe_content)
     item.image_path = f"/uploads/{filename}"
     item.embedding = vector
-    item.image_embedding_provider = provider_metadata.get("embedding_provider") or getattr(provider, "image_provider_id", None) or provider.provider_id
+    item.image_embedding_provider = provider_id
     item.image_metadata = metadata
+    # Any previous analysis described the old photo: reset it in the same transaction.
+    vision_store.reset_for_new_photo(db, item)
     try:
         db.commit(); db.refresh(item)
     except Exception:
@@ -219,7 +230,18 @@ async def upload_image(item_id: int, image: UploadFile = File(...), db: Session 
         db.rollback()
         raise
     notifications.safe_notify_matches(db, item)  # the photo can change scores; duplicates are skipped
+    # OCR, colours and labels run after the response; a failure never affects this upload.
+    background_tasks.add_task(vision_store.analyze_in_background, db, item.id, item.college_id, item.image_path)
     return item
+
+
+@app.get("/api/items/{item_id}/image-analysis", response_model=ImageAnalysisOut)
+def get_image_analysis(item_id: int, db: Session = Depends(get_db), user: User = Depends(verified_member)):
+    """Owner or college admin only. Safe fields only: no raw OCR text, identifier values or hashes."""
+    item = get_item_for_user(db, item_id, user)
+    if item.owner_id != user.id and not user.is_admin:
+        raise HTTPException(403, "Only the report owner or a college admin can see the photo analysis")
+    return vision_store.safe_view(item, vision_store.current_analysis(db, item))
 
 
 @app.get("/api/items/{item_id}/matches", response_model=list[MatchOut])
@@ -228,7 +250,9 @@ def get_matches(item_id: int, db: Session = Depends(get_db), user: User = Depend
     matches = matches_for(db, item)
     # Final defensive check: drop anything that is not in the requesting user's college.
     safe = [match for match in matches if match["item"].college_id == user.college_id == item.college_id]
-    return [{**match, "item": ItemOut.model_validate(match["item"])} for match in safe]
+    analyses = analyses_for(db, user.college_id, [item, *(match["item"] for match in safe)])
+    return [{**match, "item": ItemOut.model_validate(match["item"]),
+             "evidence": match_evidence(item, match["item"], analyses)} for match in safe]
 
 
 @app.get("/api/items/{item_id}/claim-question", response_model=ClaimQuestionOut)
@@ -324,6 +348,8 @@ def review_claim(claim_id: int, payload: ClaimReview, db: Session = Depends(get_
             Claim.id != claim.id,
             Claim.status == ClaimStatus.pending,
         ).values(status=ClaimStatus.rejected, reviewed_by_id=user.id, reviewed_at=reviewed_at))
+    if item.status == ItemStatus.resolved:
+        vision_store.clear_text_evidence(db, item)  # recovered: drop OCR terms and identifier hashes
     notifications.notify_claim_reviewed(db, claim, item, user, auto_rejected)  # same transaction as the review
     db.commit()
     db.refresh(claim)

@@ -113,7 +113,7 @@ def test_fresh_database_upgrade_to_head_creates_application_tables(tmp_path, mon
     with engine.connect() as connection:
         table_names = set(inspect(connection).get_table_names())
         assert {"users", "items", "claims", "match_feedback"}.issubset(table_names)
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261003_0008"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261004_0009"
         item_columns = {column["name"] for column in inspect(connection).get_columns("items")}
         assert {"text_embedding", "location", "image_embedding_provider", "text_embedding_provider"}.issubset(item_columns)
     engine.dispose()
@@ -380,7 +380,7 @@ def test_0008_adds_verification_without_verifying_anyone(tmp_path, monkeypatch):
                   for table in ("colleges", "users", "items", "claims", "notifications")}
     engine.dispose()
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261003_0008")
     engine = create_engine(database_url)
     with engine.begin() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261003_0008"
@@ -426,4 +426,75 @@ def test_0008_downgrade_and_reapply(tmp_path, monkeypatch):
     with engine.connect() as connection:
         assert "email_verification_tokens" in inspect(connection).get_table_names()
         assert connection.execute(text("SELECT COUNT(*) FROM users WHERE email_verified_at IS NOT NULL")).scalar_one() == 0
+    engine.dispose()
+
+
+ANALYSIS_INSERT = ("INSERT INTO item_image_analyses (item_id, college_id, image_path, analyzer_version, status, colors, attributes, "
+                   "ocr_terms, identifier_hashes, sensitive_text_detected, search_text, created_at, updated_at) "
+                   "VALUES (:item, :college, '/uploads/a.jpg', 'v', :status, '{}', '{}', '[]', '[]', 0, '', '2025-01-01', '2025-01-01')")
+
+
+def test_0009_adds_image_analysis_without_backfill(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'analysis.db').as_posix()}"
+    config = _config(database_url, monkeypatch)
+    command.upgrade(config, "20260929_0005")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        _seed_0005(connection)
+    engine.dispose()
+    command.upgrade(config, "20261003_0008")
+    tables = ("colleges", "users", "items", "claims", "notifications", "email_verification_tokens")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        before = {table: connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all() for table in tables}
+    engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261004_0009"
+        for table, rows in before.items():  # nothing existing is rewritten
+            assert connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all() == rows
+        # Item 1 has a photo, but the migration analyses nothing: the backfill is a separate command.
+        assert connection.execute(text("SELECT COUNT(*) FROM item_image_analyses")).scalar_one() == 0
+        columns = {c["name"] for c in inspect(connection).get_columns("item_image_analyses")}
+        assert "ocr_text" not in columns and "raw_text" not in columns
+        fks = {fk["name"]: fk for fk in inspect(connection).get_foreign_keys("item_image_analyses")}
+        assert fks["fk_item_image_analyses_item_same_college"]["constrained_columns"] == ["item_id", "college_id"]
+        assert fks["fk_item_image_analyses_item_same_college"]["referred_columns"] == ["id", "college_id"]
+        uniques = {u["name"] for u in inspect(connection).get_unique_constraints("item_image_analyses")}
+        assert "uq_item_image_analyses_item_id" in uniques
+        connection.execute(text("PRAGMA foreign_keys=ON"))
+        connection.execute(text(ANALYSIS_INSERT), {"item": 1, "college": 1, "status": "done"})
+        for bad in ({"item": 1, "college": 1, "status": "done"},     # second row for the same item
+                    {"item": 2, "college": 99, "status": "done"},    # college that does not own the item
+                    {"item": 2, "college": 1, "status": "bogus"}):   # unknown status
+            with pytest.raises(Exception):
+                with connection.begin_nested():
+                    connection.execute(text(ANALYSIS_INSERT), bad)
+    engine.dispose()
+
+
+def test_0009_downgrade_and_reapply(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'analysis-roundtrip.db').as_posix()}"
+    config = _config(database_url, monkeypatch)
+    command.upgrade(config, "20260929_0005")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        _seed_0005(connection)
+    engine.dispose()
+    command.upgrade(config, "head")
+    command.downgrade(config, "20261003_0008")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert "item_image_analyses" not in inspect(connection).get_table_names()
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261003_0008"
+        assert connection.execute(text("SELECT COUNT(*) FROM items")).scalar_one() == 2
+        assert connection.execute(text("SELECT image_path FROM items WHERE id = 1")).scalar_one() == "/uploads/a.jpg"
+    engine.dispose()
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert "item_image_analyses" in inspect(connection).get_table_names()
+        assert connection.execute(text("SELECT COUNT(*) FROM item_image_analyses")).scalar_one() == 0
     engine.dispose()

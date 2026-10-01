@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react'
 import { LayoutGrid, Map as MapIcon, PackageOpen, PackageSearch, RefreshCw, Search, X } from 'lucide-react'
+import { api, Item } from '../api'
 import { ItemCard, ItemCardSkeleton } from '../components/items/ItemCard'
 import { ItemsMap } from '../components/items/ItemsMap'
 import { PageHeader } from '../components/layout/PageHeader'
@@ -16,6 +18,21 @@ const STATUS_TABS = [
   { key: 'resolved', label: 'Returned' },
 ] as const
 
+/** Server-side search also covers safe photo details (colours, labels, brand/model words). */
+function usePhotoSearch(query: string, enabled: boolean) {
+  const [found, setFound] = useState<Item[]>([])
+  useEffect(() => {
+    const q = query.trim()
+    if (!enabled || !q) { setFound([]); return }
+    let active = true
+    const timer = window.setTimeout(() => {
+      api.searchItems(q.slice(0, 100)).then(rows => { if (active) setFound(rows) }).catch(() => { if (active) setFound([]) })
+    }, 300)
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [query, enabled])
+  return found
+}
+
 export default function Browse() {
   const { user, sessionLoading, items, itemsLoading, itemsError, refresh } = useApp()
   const { search } = useLocation()
@@ -32,7 +49,10 @@ export default function Browse() {
     navigate(`/browse${qs ? `?${qs}` : ''}`, { replace: true })
   }
 
-  const byText = items.filter(item => matchesText(item, query) && (!category || item.category === category))
+  const photoMatches = usePhotoSearch(query, Boolean(user))
+  const photoIds = new Set(photoMatches.map(item => item.id))
+  const pool = [...items, ...photoMatches.filter(match => !items.some(item => item.id === match.id))]
+  const byText = pool.filter(item => (matchesText(item, query) || photoIds.has(item.id)) && (!category || item.category === category))
   const shown = byText.filter(item => status === 'all' || item.status === status)
   const count = (key: string) => (key === 'all' ? byText.length : byText.filter(item => item.status === key).length)
   const filtered = Boolean(query || category || status !== 'all')
@@ -63,7 +83,7 @@ export default function Browse() {
           <label className="search-field">
             <Search size={16} aria-hidden="true" />
             <span className="sr-only">Search reports</span>
-            <input type="search" placeholder="Search title, place, description" value={query} onChange={event => setParam('q', event.target.value)} />
+            <input type="search" placeholder="Search title, place, description, photo colour or brand" value={query} onChange={event => setParam('q', event.target.value)} />
             {query && <IconButton label="Clear search" className="search-clear" onClick={() => setParam('q', '')}><X size={14} /></IconButton>}
           </label>
           <label className="select-compact">

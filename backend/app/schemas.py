@@ -105,6 +105,35 @@ class MatchOut(BaseModel):
     signals: dict[str, float | None]
     weights: dict[str, float]
     confidence: Literal["high", "medium", "low"]
+    # Plain-language agreement from photo analysis; explanatory only, never part of the score.
+    evidence: list[str] = []
+
+
+class DetectedColor(BaseModel):
+    name: str
+    share: float
+
+
+class DetectedLabel(BaseModel):
+    kind: str
+    label: str
+    confidence: float
+
+
+class ImageAnalysisOut(BaseModel):
+    """Owner/admin view of a photo analysis. Never raw OCR text, identifier values or hashes."""
+    item_id: int
+    status: Literal["none", "pending", "done", "failed", "skipped"]
+    analyzer_version: str | None
+    error_code: str | None
+    colors: list[DetectedColor]
+    labels: list[DetectedLabel]
+    text_terms: list[str]
+    visible_text_found: bool
+    identifier_count: int
+    sensitive_text_detected: bool
+    text_cleared: bool
+    updated_at: datetime | None
 
 
 class ClaimCreate(BaseModel):

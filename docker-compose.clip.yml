@@ -1,0 +1,22 @@
+# Optional CLIP labels (probable object type and material) for photo analysis. CPU-only torch.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.clip.yml build api
+#   docker compose -f docker-compose.yml -f docker-compose.clip.yml run --rm api python -m app.cli images clip-check
+#   docker compose -f docker-compose.yml -f docker-compose.clip.yml up -d
+#
+# The first clip-check downloads the model weights (about 600 MB) into the clip-models
+# volume; after that no download is needed. Normal startup never downloads weights:
+# CLIP loads on the first photo. Labels never change match scores, and AI_PROVIDER
+# (the embedding used for matching) is left as configured in .env.
+services:
+  api:
+    build:
+      args:
+        INSTALL_CLIP: "true"
+    environment:
+      ATTRIBUTE_BACKEND: clip
+      HF_HOME: /models/huggingface
+    volumes:
+      - clip-models:/models/huggingface
+volumes:
+  clip-models:

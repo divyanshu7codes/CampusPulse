@@ -1,4 +1,4 @@
-import { Clock3, MapPin } from 'lucide-react'
+import { Check, Clock3, MapPin } from 'lucide-react'
 import { Match } from '../../api'
 import { formatDistance, formatHoursApart, percent } from '../../lib/format'
 import { itemHref, SIGNAL_LABEL, SIGNAL_ORDER } from '../../lib/items'
@@ -51,6 +51,11 @@ export function MatchCard({ match, onOpen }: { match: Match; onOpen?: (match: Ma
         <span><Clock3 size={13} aria-hidden="true" />{formatHoursApart(match.time_difference_hours)}</span>
       </div>
       <SignalBars signals={match.signals} weights={match.weights} />
+      {match.evidence && match.evidence.length > 0 && (
+        <ul className="match-evidence" aria-label="Why this might match">
+          {match.evidence.map(line => <li key={line}><Check size={13} aria-hidden="true" />{line}</li>)}
+        </ul>
+      )}
       {unavailable.length > 0 && (
         <p className="match-card-note">Not scored: {unavailable.join(', ')}. The remaining signals were re-weighted.</p>
       )}

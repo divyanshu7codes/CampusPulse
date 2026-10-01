@@ -7,6 +7,7 @@ import { ClaimTimeline } from '../components/claims/ClaimTimeline'
 import { ItemLocationMap } from '../components/items/ItemsMap'
 import { ItemPhoto } from '../components/items/ItemPhoto'
 import { MatchCard } from '../components/items/MatchCard'
+import { PhotoAnalysisPanel } from '../components/items/PhotoAnalysis'
 import { ClaimStatusBadge, StatusBadge } from '../components/ui/Badges'
 import { Button, LinkButton } from '../components/ui/Button'
 import { Alert, EmptyState, Skeleton } from '../components/ui/Feedback'
@@ -178,6 +179,8 @@ export default function ItemDetail({ id }: { id: string }) {
           </div>
         </section>
       )}
+
+      {canReview && item.image_path && <PhotoAnalysisPanel item={item} />}
 
       <section className="detail-section" aria-labelledby="matches-title">
         <div className="section-head">

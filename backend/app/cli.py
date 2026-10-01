@@ -11,9 +11,12 @@ Run from backend/ (uses DATABASE_URL like the API):
     python -m app.cli admins list [--college <slug>]
     python -m app.cli admins grant <email>
     python -m app.cli admins revoke <email>
+    python -m app.cli images analyze [--missing-only] [--college <id|slug>]
+    python -m app.cli images clip-check
 
 Nothing here guesses a real college or domain: every value is supplied by the operator.
 Join codes are stored only as hashes; a generated code is printed once.
+Image commands print ids, statuses and counts only: never OCR words or identifier hashes.
 """
 import argparse
 import getpass
@@ -188,6 +191,53 @@ def admins_revoke(db, args) -> None:
     _set_admin(db, args.email, False)
 
 
+def _college_by_id_or_slug(db, value: str) -> College:
+    if value.isdigit():
+        college = db.get(College, int(value))
+        if not college:
+            raise CliError(f"No college with id {value}")
+        return college
+    return _college_by_slug(db, value)
+
+
+def images_analyze(db, args) -> None:
+    from app.vision import ImageIntelligenceService
+    from app.vision.store import backfill
+    college = _college_by_id_or_slug(db, args.college) if args.college else None
+    service = ImageIntelligenceService()
+    print(f"Analyzer {service.analyzer_version}" + (f"; college {college.slug}" if college else "; all colleges"))
+    outcomes = backfill(db, college_id=college.id if college else None, missing_only=args.missing_only, service=service)
+    if not outcomes:
+        print("No items with photos.")
+    totals: dict[str, int] = {}
+    for item_id, outcome in outcomes:
+        totals[outcome] = totals.get(outcome, 0) + 1
+        print(f"item {item_id}: {outcome}")
+    print("Summary: " + (", ".join(f"{name}={count}" for name, count in sorted(totals.items())) or "nothing to do"))
+
+
+def images_clip_check(_db, _args) -> None:
+    """Run one real CLIP inference. Succeeds only if the model actually produced labels and vectors."""
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from app.ai import CLIPImageProvider
+    from app.config import settings
+    from app.vision.attributes import ClipAttributeBackend
+    image = Image.new("RGB", (224, 224), "white")
+    ImageDraw.Draw(image).rectangle((40, 40, 184, 184), fill=(20, 60, 160))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    try:
+        vector, _metadata = CLIPImageProvider().inspect(buffer.getvalue())
+        labels = ClipAttributeBackend().labels(buffer.getvalue())
+        import torch
+    except Exception as exc:
+        raise CliError(f"CLIP inference did not run ({type(exc).__name__}): install the optional CLIP build "
+                       "and make the model weights available") from exc
+    print(f"CLIP inference OK: model={settings.clip_model} torch={torch.__version__} "
+          f"cuda={torch.cuda.is_available()} vector_dims={len(vector)} labels={len(labels)}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m app.cli", description="Manage CampusPulse colleges and college admins.")
     groups = parser.add_subparsers(dest="group", required=True)
@@ -234,6 +284,15 @@ def build_parser() -> argparse.ArgumentParser:
         sub = admins.add_parser(name)
         sub.add_argument("email")
         sub.set_defaults(handler=handler)
+
+    images = groups.add_parser("images").add_subparsers(dest="command", required=True)
+    analyze = images.add_parser("analyze", help="Analyse stored photos (colours, privacy-filtered OCR, labels)")
+    analyze.add_argument("--missing-only", action="store_true",
+                         help="Skip items whose current photo already has a finished analysis")
+    analyze.add_argument("--college", help="College id or slug; default is every college, one item at a time")
+    analyze.set_defaults(handler=images_analyze)
+    clip_check = images.add_parser("clip-check", help="Run one real CLIP inference to prove the optional build works")
+    clip_check.set_defaults(handler=images_clip_check)
     return parser
 
 

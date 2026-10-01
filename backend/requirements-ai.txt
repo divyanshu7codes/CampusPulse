@@ -1,3 +1,7 @@
-# Optional local visual-semantic provider. Large model/runtime download on first image.
+# Optional local CLIP provider (labels and/or AI_PROVIDER=clip embeddings). CPU is enough.
+# Install torch from the CPU-only index FIRST, otherwise pip on Linux pulls the multi-GB CUDA build:
+#   pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.5,<3"
+#   pip install -r requirements-ai.txt
+# The Docker build does this when INSTALL_CLIP=true (see docker-compose.clip.yml).
 torch>=2.5,<3
 transformers>=4.48,<5

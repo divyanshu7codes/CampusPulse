@@ -21,6 +21,7 @@ FastAPI ─ SQLAlchemy ─ Alembic
 - Production database: PostgreSQL with PostGIS geography and pgvector vectors.
 - Local/test database: SQLite with JSON embedding columns and no spatial SQL.
 - Images: Pillow validation, EXIF orientation, resize/re-encode, and local volume storage.
+- Photo analysis: deterministic colour names (Pillow), local Tesseract OCR behind a privacy filter, optional CPU-only CLIP labels. Nothing is sent to a hosted AI service.
 
 ## Local development
 
@@ -60,6 +61,10 @@ The API reads a `.env` file from its working directory and standard environment 
 | `AI_PROVIDER` | `offline`, compatibility alias `mock`, or `clip` | `offline` |
 | `CLIP_MODEL` | Compatible 512-dimensional local CLIP model | `openai/clip-vit-base-patch32` |
 | `ADMIN_EMAIL` | Account email granted admin role (admin of the college it registers into, only) | Empty unless configured |
+| `OCR_BACKEND` | Photo text reading: `tesseract`, `none`, or `fake` (tests) | `tesseract` (installed in the API image; falls back to no text if missing) |
+| `OCR_TIMEOUT_SECONDS` | Per-photo Tesseract time limit | `20` |
+| `ATTRIBUTE_BACKEND` | Optional object/material labels: `none` or `clip` | `none`; `clip` via `docker-compose.clip.yml` |
+| `IMAGE_IDENTIFIER_HASH_SECRET` | HMAC-SHA256 key for serial-number/asset-tag fingerprints (not derived from `JWT_SECRET`) | Empty: identifier-like text is discarded instead of fingerprinted |
 
 For Compose, copy `.env.example` to `.env` and fill `POSTGRES_PASSWORD` and `JWT_SECRET` with strong random values. The example contains no working credentials, so Compose stops until they are supplied. Use an alphanumeric database password because Compose embeds it in the database URL. Never commit `.env` or paste secrets into issue reports.
 
@@ -87,6 +92,7 @@ Apply the current schema from `backend/` with `alembic upgrade head`. To inspect
 6. `20261001_0006`: multi-college tenancy. Creates `colleges` and adds `college_id` to users, items and claims. If data already exists it creates one placeholder college (`default`, "Default College", registration **closed**, centred on the configured campus coordinates) and backfills every row into it, then makes `college_id` required and adds foreign keys, same-college composite keys and indexes. A fresh database gets no college. Downgrade refuses to run while more than one college exists, because removing `college_id` would merge tenants.
 7. `20261002_0007`: server-backed notifications. Adds a `notifications` table (same-college composite foreign keys to recipient, item and claim; `UNIQUE(recipient_user_id, dedupe_key)`; read-state indexes) and `UNIQUE(id, college_id)` on claims. Additions only; no rows are rewritten and nothing is backfilled.
 8. `20261003_0008`: college email verification. Adds nullable `users.email_verified_at` and an `email_verification_tokens` table (SHA-256 token hashes only, same-college composite foreign key, unique hash, `(user_id, created_at)` index and a partial unique index allowing one active token per user). Additions only: **no existing user is marked verified**, because no stored data proves email ownership.
+9. `20261004_0009`: photo analysis. Adds an `item_image_analyses` table (one row per item via `UNIQUE(item_id)`, same-college composite foreign key to `items(id, college_id)`, status check). There is no column for raw OCR text. Additions only, and nothing is backfilled: analyse existing photos afterwards with `python -m app.cli images analyze`.
 
 Vector columns are nullable to preserve existing reports. SQLite stores vectors as JSON and uses a text placeholder for `location`; spatial SQL runs only on PostgreSQL. PostgreSQL migrations and PostGIS operations must be exercised against a real server before deployment.
 
@@ -139,6 +145,50 @@ Every account must prove it owns its email address before using CampusPulse, in 
 
 To deliver real email with Docker Compose, add these to your own `.env` (they are not set for you): `EMAIL_BACKEND=smtp`, `EMAIL_FROM` (a sender address your provider allows), `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_SECURITY` (`starttls` on 587 or `ssl` on 465) and `FRONTEND_URL` (the address people open in their browser). Then rebuild/restart the API. See `.env.example`.
 
+## Photo analysis (image intelligence)
+
+After a photo is uploaded, the API cleans it as before (format check, size/pixel limits, EXIF rotation, resize, re-encode, metadata stripped), stores it, computes the existing match vector, and responds. **Then**, in a background task, it analyses the stored cleaned photo. The upload never waits for or fails because of this step; a failure is recorded as `failed` with an error code and the photo, its vector and the report stay as they are.
+
+Each analysis (`item_image_analyses`, one row per item, tied to the exact photo file) holds:
+
+- **Colours**: named colours (black, white, gray, brown, beige, red, orange, yellow, green, teal, blue, navy, purple, pink) with approximate shares, from a 64 px thumbnail with the centre weighted up to 5x more than the corners. Deterministic, Pillow only. It is a centre weighting, not object segmentation.
+- **Visible text** (Tesseract 5, English, `--psm 11`, CPU, 20 s limit per photo). **Raw OCR text is never stored, returned or logged.** It is classified in memory:
+  - *safe terms*: brand, product, material and colour words from a fixed vocabulary, plus short model codes such as `750ml` or `510bt`. Every other word is dropped, which is what keeps names on ID cards and notebooks out of the database;
+  - *identifier-like strings* (labelled serial numbers, service/asset tags, IMEIs, long letter+digit codes): stored **only** as HMAC-SHA256 fingerprints keyed by `IMAGE_IDENTIFIER_HASH_SECRET` and scoped to the college. With no secret configured they are discarded;
+  - *sensitive personal information* (emails, phone numbers, Aadhaar-style 12-digit and card-like digit runs, roll/student/registration numbers, ID-card fields): discarded; only a `sensitive_text_detected` flag is kept.
+- **Labels** (optional, `ATTRIBUTE_BACKEND=clip`): probable object type and material from CLIP zero-shot classification over fixed lists, kept only above a confidence floor. These are probabilities, not detections.
+- `status` (`pending`, `done`, `failed`, `skipped`), `analyzer_version` and `error_code` (`ocr_unavailable`, `ocr_failed`, `attributes_unavailable`, `image_unreadable`, `image_missing`, `analysis_error`).
+
+Who sees what:
+
+- **Owner and college admins**: `GET /api/items/{id}/image-analysis` and the "What we detected" panel on the report page: colours, labels, safe brand/model words, whether text or an identifying code was found (as a count), and a warning to crop the photo when sensitive text was detected. Never raw text, identifier values or fingerprints.
+- **Other members**: nothing from OCR directly. Search (`GET /api/items?q=`) also matches colour names, labels and safe brand/model words, always within the member's own college; fingerprints are never searchable. Matches carry an `evidence` list such as "Both photos are mostly black", "Both photos show matching visible text" or "Both photos show the same identifying code", which says *that* something agrees, never what it is.
+- `ItemOut` and `image_metadata` are unchanged; analysis data is never added to them.
+
+Lifecycle: a new or replaced photo resets the row to `pending` in the same transaction, and a late result for an older photo is discarded. When a claim is approved and the item is resolved, its OCR terms, fingerprints, text count and sensitive flag are deleted and search text is rebuilt from colours and labels only; re-analysing a resolved item never stores text again. Old photo files are still not deleted when replaced.
+
+**Matching is unchanged in this phase**: scores, signals, weights, thresholds, candidate retrieval and the 0.72 notification threshold do not use any of this yet, and analysis never sends notifications. A later phase will turn this evidence into scoring signals.
+
+Analyse photos uploaded before this feature (or re-run after changing OCR/labels):
+
+```powershell
+docker compose exec api python -m app.cli images analyze                  # every college, one item at a time
+docker compose exec api python -m app.cli images analyze --missing-only   # only photos without a finished analysis
+docker compose exec api python -m app.cli images analyze --college default
+```
+
+The command is safe to repeat (one row per item, upserted), prints only ids, statuses and counts, and never crosses colleges.
+
+**Optional CLIP labels.** The normal API image has no torch. To add CPU-only CLIP (about 1.4 GB more image, about 1.5 GB RAM when loaded; the CUDA build is never installed and the build fails if it is):
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.clip.yml build api
+docker compose -f docker-compose.yml -f docker-compose.clip.yml run --rm api python -m app.cli images clip-check   # downloads weights once (about 600 MB, needs internet)
+docker compose -f docker-compose.yml -f docker-compose.clip.yml up -d
+```
+
+Weights live in the `clip-models` volume; normal startup never downloads them (CLIP loads on the first photo). `clip-check` runs one real inference and fails unless the model actually produced a vector. The override sets only `ATTRIBUTE_BACKEND=clip`: `AI_PROVIDER` (the vector used for matching) is not changed. Without the build or the weights, analysis continues with colours and OCR and records `attributes_unavailable`.
+
 ## Notifications
 
 Notifications are created only by the server (`backend/app/notifications.py`), stored per recipient, and scoped to the recipient's college:
@@ -158,8 +208,9 @@ Each (recipient, dedupe key) can exist only once, so retries and repeated match 
 - `GET /api/colleges` (public: colleges open for sign-up, with domain hints; never join-code hashes)
 - `POST /api/auth/register` (requires `college_id`, plus `join_code` when the policy needs it; sends the first verification link), `POST /api/auth/login`, `GET /api/auth/me` (includes the user's college, map centre and `email_verified`, `email_verified_at`, `verification_resend_available_at`)
 - `POST /api/auth/verify-email/send` (signed in, unverified allowed; `202`, or `429` + `Retry-After`), `POST /api/auth/verify-email/confirm` (public; body `{"token": "…"}`)
-- `GET /api/items`, `GET /api/items/{id}`, `POST /api/items`, `POST /api/items/{id}/image` (members only, college-scoped)
-- `GET /api/items/{id}/matches`, `GET /api/stats` (members only, college-scoped)
+- `GET /api/items?status=&category=&q=` (`q` also searches safe photo details), `GET /api/items/{id}`, `POST /api/items`, `POST /api/items/{id}/image` (members only, college-scoped; photo analysis runs after the response)
+- `GET /api/items/{id}/image-analysis` (report owner or college admin only; safe fields only)
+- `GET /api/items/{id}/matches` (scores unchanged, plus an explanatory `evidence` list), `GET /api/stats` (members only, college-scoped)
 - `GET /api/items/{id}/claim-question`, `POST /api/items/{id}/claims`
 - `GET /api/claims`, `PATCH /api/claims/{id}` (owner/admin review)
 - `GET /api/dashboard` (admin of the user's own college), `GET /health`
@@ -174,8 +225,9 @@ No demo account or personal-looking seed data is inserted automatically. First c
 ### Automated checks
 
 - Python compilation (`compileall`): passed.
-- Backend test suite: **119 passed** (including 27 two-college isolation tests, 23 notification tests, 28 email-verification tests and 16 migration tests); the 4 PostgreSQL tests skip unless `TEST_POSTGRES_ADMIN_URL` is set.
-- PostgreSQL/PostGIS/pgvector tests (`tests/test_postgres_tenancy.py`, run inside the Compose network): **4 passed**, including notifications and email verification on PostgreSQL. They create and drop their own `campuspulse_test_*` database.
+- Backend test suite (Windows, no Tesseract): **143 passed, 7 skipped** (including 27 two-college isolation tests, 23 notification tests, 28 email-verification tests, 22 photo-analysis tests and 18 migration tests). Skipped: the 5 PostgreSQL tests (need `TEST_POSTGRES_ADMIN_URL`), the real-Tesseract test (needs the binary) and the CLIP test (needs `RUN_CLIP_TESTS=1` and the weights).
+- Same suite inside the API Docker image against the Compose PostgreSQL: **149 passed, 1 skipped** (CLIP), including the real-Tesseract OCR test and **5 PostgreSQL tests** (notifications, email verification and photo analysis on PostgreSQL). They create and drop their own `campuspulse_test_*` database.
+- Optional CLIP build: `images clip-check` and the CLIP integration test ran real CPU inference in Docker (torch 2.14.1+cpu, no CUDA, 512-dimensional vector). Label quality on real campus photos has not been evaluated.
 - Matching tests: **6 passed**.
 - TypeScript check (`npm exec -- tsc --noEmit`): passed.
 - Docker Compose configuration validation: passed.
@@ -195,7 +247,7 @@ The project owner verified the Docker runtime workflow:
 - The default offline visual descriptor is handcrafted and lightweight; it is not a trained vision model. The offline provider works without an external API key, and the optional CLIP provider falls back to offline matching if it cannot run.
 - Claim verification and privacy are implemented: answers are stored as hashes, submitted answers are not persisted, and review is restricted to the owner or an admin.
 - A later Windows-local frontend production build attempt was blocked by esbuild `spawn EPERM`. This local attempt did not pass; it is separate from the previously successful Docker frontend build.
-- CLIP inference with downloaded model weights has not been verified.
+- CLIP inference was verified in the optional Docker build (CPU, weights downloaded once). Matching with `AI_PROVIDER=clip` embeddings has not been evaluated, and the default stack does not include CLIP.
 
 This verification describes a college/resume MVP and does not certify the application as production-ready.
 
@@ -207,5 +259,6 @@ This verification describes a college/resume MVP and does not certify the applic
 - Email ownership is verified by link, but there is no email-change flow, no cleanup of unverified accounts that claim someone else's address, and no OTP alternative. Join codes have no rate limiting beyond slow hashing, and registration still reports when an email is already registered.
 - Uploaded photos are served from `/uploads` by unguessable file names without an authentication check, so a leaked photo URL can be opened by anyone.
 - Moving a user (and their reports and claims) to another college is not supported by the CLI.
+- Photo analysis: colours are centre-weighted, not segmented; Tesseract reads flat, high-contrast labels well and curved or small text (bottles, device engravings) poorly; the safe-word vocabulary is a fixed list, so unlisted brands are dropped; the sensitive-text rules are pattern-based and can miss or over-flag. Analysis evidence does not affect scores yet. Replaced photo files are not deleted. The API container runs as root, as before.
 - Notifications arrive by polling (about once a minute while the tab is visible), not push. There is no email delivery and no retention/cleanup job yet.
 - Production use needs HTTPS, operational secret management, backup/retention policy, monitoring, and deployment tests against actual PostgreSQL/PostGIS and Docker.

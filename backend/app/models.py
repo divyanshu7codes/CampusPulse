@@ -227,3 +227,37 @@ class EmailVerificationToken(Base):
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+ANALYSIS_STATUSES = ("pending", "done", "failed", "skipped")
+
+
+class ItemImageAnalysis(Base):
+    """Derived evidence for an item's current photo: colors, labels and redacted OCR.
+
+    Raw OCR text is never stored. Identifier-like strings exist only as keyed hashes,
+    and OCR-derived fields are cleared when the item is resolved. Never serialized
+    into ItemOut; owners/admins read a safe view via /api/items/{id}/image-analysis.
+    """
+    __tablename__ = "item_image_analyses"
+    __table_args__ = (
+        ForeignKeyConstraint(["item_id", "college_id"], ["items.id", "items.college_id"],
+                             name="fk_item_image_analyses_item_same_college"),
+        UniqueConstraint("item_id", name="uq_item_image_analyses_item_id"),
+        CheckConstraint("status IN ('pending', 'done', 'failed', 'skipped')", name="ck_item_image_analyses_status"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    item_id: Mapped[int] = mapped_column(Integer)
+    college_id: Mapped[int] = mapped_column(Integer)
+    image_path: Mapped[str] = mapped_column(String(500))  # the photo version this analysis describes
+    analyzer_version: Mapped[str] = mapped_column(String(120))
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    error_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    colors: Mapped[dict] = mapped_column(JSON, default=dict)
+    attributes: Mapped[dict] = mapped_column(JSON, default=dict)
+    ocr_terms: Mapped[list] = mapped_column(JSON, default=list)
+    identifier_hashes: Mapped[list] = mapped_column(JSON, default=list)
+    sensitive_text_detected: Mapped[bool] = mapped_column(Boolean, default=False)
+    search_text: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)

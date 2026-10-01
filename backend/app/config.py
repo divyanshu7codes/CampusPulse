@@ -33,6 +33,16 @@ class Settings(BaseSettings):
     verification_max_per_hour: int = 5
     verification_max_per_day: int = 10
 
+    # Image intelligence: runs on the cleaned photo after upload, in a background task.
+    # OCR: "tesseract" (falls back to no text if the binary is missing), "fake" (tests) or "none".
+    ocr_backend: Literal["none", "fake", "tesseract"] = "tesseract"
+    ocr_timeout_seconds: float = 20.0
+    ocr_languages: str = "eng"
+    # Optional object/material labels: "clip" needs the optional CLIP build (see README).
+    attribute_backend: Literal["none", "clip"] = "none"
+    # HMAC key for serial/asset-tag fingerprints. Empty = identifier-like text is discarded.
+    image_identifier_hash_secret: str = ""
+
     @property
     def allowed_origins(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]

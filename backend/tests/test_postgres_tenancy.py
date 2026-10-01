@@ -84,7 +84,7 @@ def test_postgres_0006_backfill_constraints_and_data_preservation(pg_url):
     command.upgrade(config, "head")
     engine = create_engine(pg_url)
     with engine.begin() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261003_0008"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261004_0009"
         assert connection.execute(text("SELECT slug, membership_policy FROM colleges")).all() == [("default", "closed")]
         for table in ("users", "items", "claims"):
             assert connection.execute(text(f"SELECT COUNT(*) FROM {table} WHERE college_id IS NULL")).scalar_one() == 0
@@ -312,6 +312,95 @@ def test_postgres_email_verification_partial_index_and_flow(pg_url):
         assert client.post("/api/auth/verify-email/confirm", json={"token": token}).status_code == 400
         assert client.get("/api/auth/me", headers=headers).json()["email_verified"] is True
         assert client.get("/api/items", headers=headers).status_code == 200
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous
+        engine.dispose()
+
+
+def test_postgres_image_analysis_constraints_flow_and_scoped_search(pg_url):
+    command.upgrade(_alembic(pg_url), "head")
+    from fastapi.testclient import TestClient
+    from app.db import get_db
+    from app.main import app
+    from app.models import College, ItemImageAnalysis
+    from app.security import hash_join_code
+    from app.vision.ocr import FakeOcrBackend
+
+    engine = create_engine(pg_url)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    with Session() as db:
+        db.add_all([College(slug="alpha", name="Alpha", membership_policy="join_code", allowed_email_domains=[],
+                            join_code_hash=hash_join_code("ALPHA-CODE"), center_latitude=28.6, center_longitude=77.2),
+                    College(slug="beta", name="Beta", membership_policy="join_code", allowed_email_domains=[],
+                            join_code_hash=hash_join_code("BETA-CODE"), center_latitude=28.6, center_longitude=77.2)])
+        db.commit()
+        ids = {c.slug: c.id for c in db.query(College).all()}
+
+    def override():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    previous = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override
+    client = TestClient(app)
+    try:
+        def member(email, slug, code):
+            response = client.post("/api/auth/register", json={"name": "Member", "email": email, "password": "safe-password-123",
+                                                               "college_id": ids[slug], "join_code": code})
+            assert response.status_code == 201, response.text
+            _mark_verified(Session, response.json()["user"]["id"])
+            return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+        alpha, beta = member("a@alpha.example", "alpha", "ALPHA-CODE"), member("b@beta.example", "beta", "BETA-CODE")
+        items = {}
+        for name, headers in (("alpha", alpha), ("beta", beta)):
+            body = {"status": "found", "title": "Bottle", "description": "", "category": "Bottle", "location_name": "Gate",
+                    "latitude": 28.6, "longitude": 77.2, "occurred_at": datetime.now(timezone.utc).isoformat()}
+            items[name] = client.post("/api/items", headers=headers, json=body).json()["id"]
+            stream = BytesIO(); Image.new("RGB", (24, 24), "red").save(stream, format="PNG")
+            FakeOcrBackend.text = "MILTON 750ml S/N: AB12-CD345678 Call 9876543210"
+            assert client.post(f"/api/items/{items[name]}/image", headers=headers,
+                               files={"image": ("p.png", stream.getvalue(), "image/png")}).status_code == 200
+        FakeOcrBackend.text = ""
+
+        with Session() as db:
+            rows = {row.item_id: row for row in db.scalars(select(ItemImageAnalysis)).all()}
+            assert len(rows) == 2 and all(row.status == "done" for row in rows.values())
+            alpha_row = rows[items["alpha"]]
+            assert alpha_row.ocr_terms == ["milton", "750ml"] and alpha_row.sensitive_text_detected is True
+            assert len(alpha_row.identifier_hashes) == 1
+            assert rows[items["alpha"]].identifier_hashes != rows[items["beta"]].identifier_hashes  # college-scoped HMAC
+            raw = db.execute(text("SELECT row_to_json(a)::text FROM item_image_analyses a")).scalars().all()
+            assert not any("9876543210" in r or "ab12" in r.lower() for r in raw)
+        with pytest.raises(IntegrityError):  # second row for the same item
+            with engine.begin() as connection:
+                connection.execute(text("INSERT INTO item_image_analyses (item_id,college_id,image_path,analyzer_version,status,colors,"
+                                        "attributes,ocr_terms,identifier_hashes,sensitive_text_detected,search_text,created_at,updated_at) "
+                                        "VALUES (:i,:c,'/uploads/x.jpg','v','done','{}','{}','[]','[]',false,'',now(),now())"),
+                                   {"i": items["alpha"], "c": ids["alpha"]})
+        with pytest.raises(IntegrityError):  # analysis row claiming another college's item
+            with engine.begin() as connection:
+                connection.execute(text("DELETE FROM item_image_analyses WHERE item_id = :i"), {"i": items["alpha"]})
+                connection.execute(text("INSERT INTO item_image_analyses (item_id,college_id,image_path,analyzer_version,status,colors,"
+                                        "attributes,ocr_terms,identifier_hashes,sensitive_text_detected,search_text,created_at,updated_at) "
+                                        "VALUES (:i,:c,'/uploads/x.jpg','v','done','{}','{}','[]','[]',false,'',now(),now())"),
+                                   {"i": items["alpha"], "c": ids["beta"]})
+        with pytest.raises(IntegrityError):  # unknown status
+            with engine.begin() as connection:
+                connection.execute(text("UPDATE item_image_analyses SET status = 'bogus' WHERE item_id = :i"), {"i": items["beta"]})
+
+        found = client.get("/api/items", params={"q": "milton"}, headers=alpha).json()
+        assert [row["id"] for row in found] == [items["alpha"]]
+        assert client.get("/api/items", params={"q": "ab12cd345678"}, headers=alpha).json() == []
+        analysis = client.get(f"/api/items/{items['alpha']}/image-analysis", headers=alpha)
+        assert analysis.status_code == 200 and analysis.json()["identifier_count"] == 1
+        assert client.get(f"/api/items/{items['alpha']}/image-analysis", headers=beta).status_code == 404
     finally:
         if previous is None:
             app.dependency_overrides.pop(get_db, None)
