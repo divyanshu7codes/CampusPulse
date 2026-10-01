@@ -7,6 +7,8 @@ import io
 import logging
 import os
 import re
+import smtplib
+import ssl
 from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("DATABASE_URL", "sqlite://")
@@ -443,9 +445,8 @@ def test_console_backend_writes_message_to_its_stream():
     assert "DEVELOPMENT EMAIL" in stream.getvalue() and "Alpha College" in stream.getvalue()
 
 
-def test_smtp_backend_configures_without_network_and_sends_via_smtplib(monkeypatch):
-    calls = []
-
+def fake_smtp_classes(calls: list, login_error: Exception | None = None):
+    """Network-free stand-ins for smtplib.SMTP / SMTP_SSL that record every call (and any TLS context)."""
     class FakeSMTP:
         def __init__(self, host, port, timeout):
             calls.append(("connect", host, port, timeout))
@@ -453,23 +454,107 @@ def test_smtp_backend_configures_without_network_and_sends_via_smtplib(monkeypat
             return self
         def __exit__(self, *exc):
             return False
-        def starttls(self):
-            calls.append(("starttls",))
+        def starttls(self, context=None):
+            calls.append(("starttls", context))
         def login(self, username, password):
+            if login_error is not None:
+                raise login_error
             calls.append(("login", username, password))
         def send_message(self, message):
             calls.append(("send", message["To"], message["From"]))
 
+    class FakeSMTPSSL(FakeSMTP):
+        def __init__(self, host, port, timeout, context=None):
+            calls.append(("connect_ssl", host, port, timeout, context))
+
+    return FakeSMTP, FakeSMTPSSL
+
+
+def assert_verifying_context(context):
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname is True
+
+
+def test_smtp_backend_configures_without_network_and_sends_via_smtplib(monkeypatch):
+    calls = []
+    fake_smtp, _ = fake_smtp_classes(calls)
     backend = SmtpBackend(host="smtp.example", port=587, username="user", password="smtp-secret", security="starttls",
                           sender="CampusPulse <no-reply@mail.example>", timeout=5)
     assert "smtp-secret" not in repr(backend)
     assert calls == []  # constructing it never touches the network
-    monkeypatch.setattr(email_module.smtplib, "SMTP", FakeSMTP)
+    monkeypatch.setattr(email_module.smtplib, "SMTP", fake_smtp)
     backend.send(OutgoingEmail(to="a@alpha.example", subject="s", text="t"))
-    assert calls == [("connect", "smtp.example", 587, 5), ("starttls",), ("login", "user", "smtp-secret"),
-                     ("send", "a@alpha.example", "CampusPulse <no-reply@mail.example>")]
+    assert [call[0] for call in calls] == ["connect", "starttls", "login", "send"]
+    assert calls[0] == ("connect", "smtp.example", 587, 5)
+    assert calls[2:] == [("login", "user", "smtp-secret"), ("send", "a@alpha.example", "CampusPulse <no-reply@mail.example>")]
     with pytest.raises(ValueError):
         SmtpBackend(host="", port=587, username="", password="", security="starttls", sender="x@mail.example", timeout=5)
+
+
+def test_starttls_receives_a_certificate_verifying_context(monkeypatch):
+    calls = []
+    fake_smtp, fake_ssl = fake_smtp_classes(calls)
+    monkeypatch.setattr(email_module.smtplib, "SMTP", fake_smtp)
+    monkeypatch.setattr(email_module.smtplib, "SMTP_SSL", fake_ssl)
+    SmtpBackend(host="smtp.example", port=587, username="user", password="smtp-secret", security="starttls",
+                sender="x@mail.example", timeout=5).send(OutgoingEmail(to="a@alpha.example", subject="s", text="t"))
+    [starttls] = [call for call in calls if call[0] == "starttls"]
+    assert_verifying_context(starttls[1])
+    assert not any(call[0] == "connect_ssl" for call in calls)  # plain connection, upgraded by STARTTLS
+
+
+def test_smtp_ssl_receives_a_certificate_verifying_context(monkeypatch):
+    calls = []
+    fake_smtp, fake_ssl = fake_smtp_classes(calls)
+    monkeypatch.setattr(email_module.smtplib, "SMTP", fake_smtp)
+    monkeypatch.setattr(email_module.smtplib, "SMTP_SSL", fake_ssl)
+    SmtpBackend(host="smtp.example", port=465, username="user", password="smtp-secret", security="ssl",
+                sender="x@mail.example", timeout=7).send(OutgoingEmail(to="a@alpha.example", subject="s", text="t"))
+    assert [call[0] for call in calls] == ["connect_ssl", "login", "send"]  # no STARTTLS on an SSL connection
+    _, host, port, timeout, context = calls[0]
+    assert (host, port, timeout) == ("smtp.example", 465, 7)
+    assert_verifying_context(context)
+
+
+def test_smtp_security_none_and_no_username_keep_their_behaviour(monkeypatch):
+    calls = []
+    fake_smtp, fake_ssl = fake_smtp_classes(calls)
+    monkeypatch.setattr(email_module.smtplib, "SMTP", fake_smtp)
+    monkeypatch.setattr(email_module.smtplib, "SMTP_SSL", fake_ssl)
+    SmtpBackend(host="relay.example", port=25, username="", password="", security="none",
+                sender="x@mail.example", timeout=5).send(OutgoingEmail(to="a@alpha.example", subject="s", text="t"))
+    assert calls == [("connect", "relay.example", 25, 5), ("send", "a@alpha.example", "x@mail.example")]  # no TLS, no login
+    with pytest.raises(ValueError):
+        SmtpBackend(host="smtp.example", port=587, username="", password="", security="tls", sender="x@mail.example", timeout=5)
+    with pytest.raises(ValueError):
+        SmtpBackend(host="smtp.example", port=587, username="", password="", security="starttls", sender="", timeout=5)
+
+
+def test_smtp_backend_is_built_from_settings_unchanged(monkeypatch):
+    for name, value in {"email_backend": "smtp", "smtp_host": "smtp.example", "smtp_port": 2525, "smtp_username": "user",
+                        "smtp_password": "smtp-secret", "smtp_security": "ssl", "email_from": "CampusPulse <a@mail.example>",
+                        "smtp_timeout_seconds": 3.5}.items():
+        monkeypatch.setattr(email_module.settings, name, value)
+    backend = email_module.build_backend()
+    assert isinstance(backend, SmtpBackend)
+    assert (backend.host, backend.port, backend.username, backend.security, backend.sender, backend.timeout) == (
+        "smtp.example", 2525, "user", "ssl", "CampusPulse <a@mail.example>", 3.5)
+    assert "smtp-secret" not in repr(backend) and "smtp-secret" not in str(backend)
+
+
+def test_smtp_failure_logs_never_contain_credentials_or_links(monkeypatch, caplog):
+    secret = "smtp-secret-value-123"
+    calls = []
+    fake_smtp, _ = fake_smtp_classes(calls, login_error=smtplib.SMTPAuthenticationError(535, f"bad {secret}".encode()))
+    monkeypatch.setattr(email_module.smtplib, "SMTP", fake_smtp)
+    backend = SmtpBackend(host="smtp.example", port=587, username="user", password=secret, security="starttls",
+                          sender="x@mail.example", timeout=5)
+    monkeypatch.setattr(verification, "get_email_service", lambda: EmailService(backend))
+    with caplog.at_level(logging.DEBUG):
+        registered = register("student@alpha.example")
+    assert registered.status_code == 201  # a failed send never fails registration
+    assert "Verification email failed" in caplog.text and "error=SMTPAuthenticationError" in caplog.text
+    assert secret not in caplog.text and "#token=" not in caplog.text and secret not in registered.text
 
 
 def test_existing_users_are_unverified_until_they_confirm():

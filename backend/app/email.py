@@ -4,12 +4,14 @@ Backends (chosen by EMAIL_BACKEND):
 - memory:  keeps messages in MEMORY_OUTBOX (tests only).
 - console: writes the message to stdout (local development only; the message,
            including any link, is visible to whoever can read the process output).
-- smtp:    sends with the standard library's smtplib (no third-party package).
+- smtp:    sends with the standard library's smtplib (no third-party package), verifying
+           the server's TLS certificate and hostname for starttls and ssl.
 
 Callers use EmailService and never talk to SMTP directly. Nothing here logs message
 bodies, links or credentials.
 """
 import smtplib
+import ssl
 import sys
 from dataclasses import dataclass
 from email.message import EmailMessage as MimeMessage
@@ -76,10 +78,16 @@ class SmtpBackend:
         mime = MimeMessage()
         mime["From"], mime["To"], mime["Subject"] = self.sender, message.to, message.subject
         mime.set_content(message.text)
-        smtp_class = smtplib.SMTP_SSL if self.security == "ssl" else smtplib.SMTP
-        with smtp_class(self.host, self.port, timeout=self.timeout) as server:
+        # Verify the server's certificate and hostname. Without an explicit context smtplib
+        # encrypts but accepts any certificate, so the login could be sent to an impostor.
+        context = ssl.create_default_context()
+        if self.security == "ssl":
+            connection = smtplib.SMTP_SSL(self.host, self.port, timeout=self.timeout, context=context)
+        else:
+            connection = smtplib.SMTP(self.host, self.port, timeout=self.timeout)
+        with connection as server:
             if self.security == "starttls":
-                server.starttls()
+                server.starttls(context=context)
             if self.username:
                 server.login(self.username, self._password)
             server.send_message(mime)
