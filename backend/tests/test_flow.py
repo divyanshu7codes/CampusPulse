@@ -424,6 +424,10 @@ def test_candidate_retrieval_accepts_array_like_embeddings_without_truth_test():
         id=1,
         college_id=1,
         status=ItemStatus.lost,
+        title="Blue wallet",
+        description="",
+        category="Other",
+        image_path=None,
         embedding=vector,
         image_embedding_provider="offline-visual-v1",
         text_embedding=None,
@@ -435,10 +439,13 @@ def test_candidate_retrieval_accepts_array_like_embeddings_without_truth_test():
     db = Mock()
     db.bind = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
     db.execute.return_value.scalars.return_value.all.return_value = []
+    db.execute.return_value.all.return_value = []  # Phase 9 fingerprint lookups
     db.scalars.return_value.all.return_value = []
 
     assert retrieve_candidates(db, item) == []
-    assert db.execute.call_count == 1  # the visual ANN candidate query ran
+    # Phase 9 adds HNSW tuning and evidence lookups, so count the visual ANN query itself.
+    ann_queries = [call for call in db.execute.call_args_list if "embedding <=>" in str(call.args[0])]
+    assert len(ann_queries) == 1  # the visual ANN candidate query ran
     assert cosine(vector, AmbiguousVector([0.25, 0.75])) == pytest.approx(1.0)
 
 
@@ -459,7 +466,9 @@ def test_final_match_score_is_weighted_explainable_and_ranked():
     row = score_candidate(source, likely)
     assert row["score"] == pytest.approx(1.0)
     assert sum(row["weights"].values()) == pytest.approx(1.0)
-    assert set(row["signals"]) == {"image", "category", "text", "location", "time"}
+    # Phase 9: five base signals plus three photo-analysis signals (None without analysis).
+    assert set(row["signals"]) == {"image", "text", "ocr", "color", "attributes", "category", "location", "time"}
+    assert row["item_similarity"] == pytest.approx(1.0) and row["context_similarity"] == pytest.approx(1.0)
     assert row["confidence"] == "high"
     assert score_candidate(source, weak)["score"] < row["score"]
 

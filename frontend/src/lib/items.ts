@@ -15,19 +15,30 @@ export const itemHref = (item: Pick<Item, 'id'> | number) => `/items/${typeof it
 
 export const categoryKey = (category: string) => category.toLowerCase().replace(/[^a-z]/g, '') || 'other'
 
-/** Plain-language names for the five matching signals the API returns. */
+/** Plain-language names for the matching signals the API returns (never shown as raw keys). */
 export const SIGNAL_LABEL: Record<string, string> = {
   image: 'Photo similarity',
-  category: 'Category',
   text: 'Description',
+  ocr: 'Brand/model text',
+  color: 'Colour',
+  attributes: 'Object type',
+  category: 'Category',
   location: 'Location',
   time: 'Time',
 }
 
-export const SIGNAL_ORDER = ['image', 'category', 'text', 'location', 'time']
+export const ITEM_SIGNALS = ['image', 'text', 'ocr', 'color', 'attributes']
+export const CONTEXT_SIGNALS = ['category', 'location', 'time']
 
-/** Base weights from the backend README (32/18/18/17/15). Used only for explanatory copy. */
-export const BASE_WEIGHTS: Record<string, number> = { image: 0.32, category: 0.18, text: 0.18, location: 0.17, time: 0.15 }
+/**
+ * Initial matching weights, mirroring backend app/matching.py. Chosen by reasoning about each signal:
+ * not trained, calibrated or validated on labelled data. Used only for explanatory copy.
+ */
+export const MATCH_WEIGHTS = {
+  groups: { item: 0.65, context: 0.35 } as Record<string, number>,
+  item: { image: 0.35, text: 0.25, ocr: 0.15, color: 0.10, attributes: 0.05 } as Record<string, number>,
+  context: { category: 0.40, location: 0.35, time: 0.25 } as Record<string, number>,
+}
 
 export const matchesText = (item: Item, query: string) =>
   `${item.title} ${item.description} ${item.category} ${item.location_name}`.toLowerCase().includes(query.trim().toLowerCase())

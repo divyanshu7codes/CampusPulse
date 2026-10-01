@@ -14,17 +14,18 @@ import logging
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import func, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.matching import matches_for
-from app.models import Claim, ClaimStatus, Item, ItemStatus, Notification, NotificationType, User
+from app.models import Claim, ClaimStatus, Item, ItemImageAnalysis, ItemStatus, Notification, NotificationType, User
 from app.tenancy import notifications_for
 
 log = logging.getLogger(__name__)
 
-# The existing "high" confidence cut-off in app.matching.score_candidate.
+# The "high" confidence score cut-off in app.matching. Notifying also needs the matching gate
+# (item similarity >= 0.60 or an exact identifier match), see row["notify_eligible"].
 MATCH_NOTIFY_MIN_SCORE = 0.72
 MAX_PAGE_SIZE = 100
 
@@ -144,12 +145,13 @@ def notify_matches_for_new_item(db: Session, item: Item) -> int:
     notified (they see matches on screen). Commits its own rows; callers run it only
     after the report itself has been committed.
     """
-    if item.status == ItemStatus.resolved:
-        return 0
+    if item.status == ItemStatus.resolved or analysis_pending(db, item):
+        return 0  # a photo still being analysed: notify once the analysis has finished
     created = 0
     for row in matches_for(db, item):
         other = row["item"]
-        if row["score"] < MATCH_NOTIFY_MIN_SCORE or other.owner_id == item.owner_id or other.college_id != item.college_id:
+        if (row["score"] < MATCH_NOTIFY_MIN_SCORE or not row["notify_eligible"]
+                or other.owner_id == item.owner_id or other.college_id != item.college_id):
             continue
         low, high = sorted((item.id, other.id))
         kind = "found" if item.status == ItemStatus.found else "lost"
@@ -161,6 +163,16 @@ def notify_matches_for_new_item(db: Session, item: Item) -> int:
         )
     db.commit()
     return created
+
+
+def analysis_pending(db: Session, item: Item) -> bool:
+    """True while the item's current photo is queued for analysis."""
+    if not item.image_path:
+        return False
+    status = db.scalar(select(ItemImageAnalysis.status).where(
+        ItemImageAnalysis.item_id == item.id, ItemImageAnalysis.college_id == item.college_id,
+        ItemImageAnalysis.image_path == item.image_path))
+    return status == "pending"
 
 
 def safe_notify_matches(db: Session, item: Item) -> None:

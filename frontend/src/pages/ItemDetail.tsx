@@ -186,7 +186,7 @@ export default function ItemDetail({ id }: { id: string }) {
         <div className="section-head">
           <div>
             <h2 id="matches-title"><Sparkles size={20} aria-hidden="true" />Possible matches</h2>
-            <p>{matchHeading}. Scored on photo, category, description, location and time.</p>
+            <p>{matchHeading}. Scored on how alike the items are (photo, description, brand text, colour) and on category, place and time.</p>
           </div>
           {state === 'ready' && <Button variant="ghost" size="sm" icon={<RefreshCw size={15} aria-hidden="true" />} onClick={retry}>Check again</Button>}
         </div>

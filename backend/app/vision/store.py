@@ -151,10 +151,27 @@ def run_analysis(db: Session, item_id: int, college_id: int, image_path: str,
         return "failed"
 
 
+def notify_after_analysis(db: Session, item_id: int, college_id: int, image_path: str) -> None:
+    """Run match notifications once, for the photo version that was just analysed."""
+    from app import notifications  # imported here: notifications -> matching -> vision
+    item = db.scalar(select(Item).where(Item.id == item_id, Item.college_id == college_id))
+    if item is not None and item.image_path == image_path:
+        notifications.safe_notify_matches(db, item)  # never raises; duplicates are skipped by key
+
+
 def analyze_in_background(db: Session, item_id: int, college_id: int, image_path: str) -> None:
-    """BackgroundTasks entry point (runs in a worker thread after the response)."""
+    """BackgroundTasks entry point (runs in a worker thread after the response).
+
+    Matching notifications run once the analysis has finished as done, failed or skipped, using
+    whatever signals exist. BackgroundTasks live in the API process: a restart while a photo is
+    pending leaves the row "pending" until `python -m app.cli images analyze --missing-only`.
+    """
     try:
-        run_analysis(db, item_id, college_id, image_path)
+        outcome = run_analysis(db, item_id, college_id, image_path)
+        if outcome in ("done", "failed", "skipped"):
+            notify_after_analysis(db, item_id, college_id, image_path)
+    except Exception as exc:
+        logger.warning("Post-analysis matching failed item_id=%s error=%s", item_id, type(exc).__name__)
     finally:
         db.close()
 
@@ -204,8 +221,11 @@ def search_condition(q: str):
 
 
 def backfill(db: Session, college_id: int | None = None, missing_only: bool = False,
-             service: ImageIntelligenceService | None = None) -> list[tuple[int, str]]:
-    """Analyse stored photos one item at a time. Safe to repeat: one row per item, upserted."""
+             service: ImageIntelligenceService | None = None, notify: bool = False) -> list[tuple[int, str]]:
+    """Analyse stored photos one item at a time. Safe to repeat: one row per item, upserted.
+
+    Sends no match notifications unless notify=True (CLI --notify).
+    """
     service = service or ImageIntelligenceService()
     query = select(Item.id, Item.college_id).where(Item.image_path.is_not(None)).order_by(Item.id)
     if college_id is not None:
@@ -219,5 +239,8 @@ def backfill(db: Session, college_id: int | None = None, missing_only: bool = Fa
             continue
         reset_for_new_photo(db, item, service)
         db.commit()
-        outcomes.append((item_id, run_analysis(db, item.id, item.college_id, item.image_path, service)))
+        outcome = run_analysis(db, item.id, item.college_id, item.image_path, service)
+        outcomes.append((item_id, outcome))
+        if notify and outcome in ("done", "failed", "skipped"):
+            notify_after_analysis(db, item.id, item.college_id, item.image_path)
     return outcomes

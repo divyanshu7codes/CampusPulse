@@ -2,14 +2,17 @@ import { Clock3, Lock, MapPin, Sparkles } from 'lucide-react'
 
 /*
  * Illustrative product mock (not live data): a lost report and a found report
- * joined by a match card. The five bars use the real signal names and the
- * real base weights, and the score is their actual weighted sum:
- * .32*.90 + .18*1 + .18*.78 + .17*.96 + .15*.92 ≈ 0.91.
+ * joined by a match card. The bars use the real signal names, and the score is
+ * the real two-group formula with the initial weights:
+ * item    = (.35*.90 + .25*.78 + .10*.95) / .70 ≈ .864   (no brand text or labels measured)
+ * context = .40*1 + .35*.96 + .25*.92 ≈ .966
+ * score   = .65*.864 + .35*.966 ≈ 0.90
  */
 const SIGNALS = [
   { name: 'Photo', value: 90 },
-  { name: 'Category', value: 100 },
   { name: 'Description', value: 78 },
+  { name: 'Colour', value: 95 },
+  { name: 'Category', value: 100 },
   { name: 'Location', value: 96 },
   { name: 'Time', value: 92 },
 ]
@@ -32,7 +35,7 @@ function BackpackArt({ variant }: { variant: 'lost' | 'found' }) {
 
 export function HeroVisual() {
   return (
-    <figure className="hero-visual" aria-label="Example: a lost backpack report and a found backpack report, linked by a 91% possible match.">
+    <figure className="hero-visual" aria-label="Example: a lost backpack report and a found backpack report, linked by a 90% possible match.">
       <svg className="hv-links" viewBox="0 0 560 520" preserveAspectRatio="none" aria-hidden="true">
         <path className="hv-path hv-path-a" pathLength={1} d="M120 168 C 120 250, 210 268, 300 268" />
         <path className="hv-path hv-path-b" pathLength={1} d="M300 268 C 210 268, 140 300, 140 372" />
@@ -52,7 +55,7 @@ export function HeroVisual() {
       <div className="hv-match" aria-hidden="true">
         <div className="hv-match-head">
           <span className="hv-match-label"><Sparkles size={14} />Possible match</span>
-          <span className="hv-score">91%</span>
+          <span className="hv-score">90%</span>
         </div>
         <ul className="hv-bars">
           {SIGNALS.map((signal, index) => (

@@ -8,6 +8,7 @@ drops only that database afterwards. It never connects to or changes the
 application database.
 """
 import os
+import re
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -401,6 +402,135 @@ def test_postgres_image_analysis_constraints_flow_and_scoped_search(pg_url):
         analysis = client.get(f"/api/items/{items['alpha']}/image-analysis", headers=alpha)
         assert analysis.status_code == 200 and analysis.json()["identifier_count"] == 1
         assert client.get(f"/api/items/{items['alpha']}/image-analysis", headers=beta).status_code == 404
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous
+        engine.dispose()
+
+
+def test_postgres_iterative_hnsw_finds_filtered_neighbours_and_evidence_candidates(pg_url):
+    """Phase 9 retrieval on PostgreSQL: iterative HNSW scans, fingerprint (jsonb ?|) and brand-word candidates."""
+    command.upgrade(_alembic(pg_url), "head")
+    import random
+    from fastapi.testclient import TestClient
+    from app import matching
+    from app.db import get_db
+    from app.main import app
+    from app.models import College, Item, ItemImageAnalysis, ItemStatus
+    from app.security import hash_join_code
+    from app.vision.ocr import FakeOcrBackend
+
+    engine = create_engine(pg_url)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    rng = random.Random(9)
+    query_vector = [rng.uniform(-1, 1) for _ in range(512)]
+
+    def near(scale):
+        return "[" + ",".join(str(v + rng.uniform(-scale, scale)) for v in query_vector) + "]"
+
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO colleges (id,slug,name,membership_policy,allowed_email_domains,center_latitude,center_longitude,is_active,created_at) "
+                                "VALUES (1,'alpha','Alpha','closed','[]',28.6,77.2,true,now()),(2,'beta','Beta','closed','[]',28.6,77.2,true,now())"))
+        connection.execute(text("INSERT INTO users (id,college_id,name,email,password_hash,is_admin,created_at) VALUES "
+                                "(1,1,'A','a@alpha.example','x',false,now()),(2,2,'B','b@beta.example','x',false,now())"))
+        for table in ("colleges", "users"):  # explicit ids above: move the sequences past them
+            connection.execute(text(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), (SELECT max(id) FROM {table}))"))
+        insert = text("INSERT INTO items (college_id,owner_id,status,title,description,category,location_name,latitude,longitude,occurred_at,"
+                      "image_metadata,embedding,image_embedding_provider,created_at) VALUES "
+                      "(:c,:o,CAST(:s AS itemstatus),:t,'','Other','Gate',28.6,77.2,now(),'{}',CAST(:v AS vector),'p',now()) RETURNING id")
+        source_id = connection.execute(insert, {"c": 1, "o": 1, "s": "lost", "t": "source", "v": near(0)}).scalar_one()
+        target_id = connection.execute(insert, {"c": 1, "o": 1, "s": "found", "t": "target", "v": near(0.6)}).scalar_one()
+        for n in range(300):  # closer neighbours, all in the other college
+            connection.execute(insert, {"c": 2, "o": 2, "s": "found", "t": f"noise {n}", "v": near(0.05)})
+        connection.execute(text("ANALYZE items"))
+
+    def neighbours(tuned):
+        with Session() as db:
+            db.execute(text("SET LOCAL enable_seqscan = off"))
+            db.execute(text("SET LOCAL enable_bitmapscan = off"))
+            db.execute(text("SET LOCAL enable_sort = off"))
+            applied = matching.tune_hnsw(db) if tuned else False
+            item = db.get(Item, source_id)
+            plan = " ".join(db.execute(text(
+                "EXPLAIN SELECT id FROM items WHERE college_id = 1 AND status = 'found' AND id <> :i AND embedding IS NOT NULL "
+                "AND image_embedding_provider = 'p' ORDER BY embedding <=> (SELECT embedding FROM items WHERE id = :i) LIMIT 100"),
+                {"i": source_id}).scalars().all())
+            ids = matching.vector_neighbours(db, item, "embedding", "image_embedding_provider", item.embedding, "p", ItemStatus.found)
+            db.rollback()
+            return applied, plan, ids
+
+    applied, plan, plain_ids = neighbours(tuned=False)
+    assert "ix_items_embedding_hnsw" in plan  # the HNSW index really is in use
+    assert target_id not in plain_ids          # pre-Phase 9 behaviour: filtered away after ~40 global neighbours
+    applied, plan, tuned_ids = neighbours(tuned=True)
+    assert applied is True and target_id in tuned_ids and set(tuned_ids) == {target_id}
+
+    # Fingerprint and brand-word candidates through the real upload flow (jsonb ?| on PostgreSQL).
+    with Session() as db:
+        db.add_all([College(slug="gamma", name="Gamma", membership_policy="join_code", allowed_email_domains=[],
+                            join_code_hash=hash_join_code("GAMMA-CODE"), center_latitude=28.6, center_longitude=77.2),
+                    College(slug="delta", name="Delta", membership_policy="join_code", allowed_email_domains=[],
+                            join_code_hash=hash_join_code("DELTA-CODE"), center_latitude=28.6, center_longitude=77.2)])
+        db.commit()
+        ids = {c.slug: c.id for c in db.query(College).all()}
+
+    def override():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    previous = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override
+    client = TestClient(app)
+    try:
+        def member(email, slug, code):
+            response = client.post("/api/auth/register", json={"name": "Member", "email": email, "password": "safe-password-123",
+                                                               "college_id": ids[slug], "join_code": code})
+            assert response.status_code == 201, response.text
+            _mark_verified(Session, response.json()["user"]["id"])
+            return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+        def post(headers, status, title, category="Other"):
+            body = {"status": status, "title": title, "description": "", "category": category, "location_name": "Gate",
+                    "latitude": 28.6, "longitude": 77.2, "occurred_at": datetime.now(timezone.utc).isoformat()}
+            return client.post("/api/items", headers=headers, json=body).json()["id"]
+
+        def photo(headers, item_id, color, ocr):
+            stream = BytesIO(); Image.new("RGB", (24, 24), color).save(stream, format="PNG")
+            FakeOcrBackend.text = ocr
+            assert client.post(f"/api/items/{item_id}/image", headers=headers,
+                               files={"image": ("p.png", stream.getvalue(), "image/png")}).status_code == 200
+
+        gamma_finder, gamma_loser = member("f@gamma.example", "gamma", "GAMMA-CODE"), member("l@gamma.example", "gamma", "GAMMA-CODE")
+        delta = member("d@delta.example", "delta", "DELTA-CODE")
+        found = post(gamma_finder, "found", "Plain box")
+        photo(gamma_finder, found, "red", "MILTON 750ml S/N: AB12-CD345678")
+        lost_serial = post(gamma_loser, "lost", "Lost thing")
+        photo(gamma_loser, lost_serial, "blue", "S/N: AB12-CD345678")
+        lost_brand = post(gamma_loser, "lost", "My Milton bottle")
+        delta_found = post(delta, "found", "Milton bottle")
+        photo(delta, delta_found, "red", "MILTON 750ml S/N: AB12-CD345678")
+        FakeOcrBackend.text = ""
+        with Session() as db:
+            source = db.get(Item, lost_serial)
+            analyses = matching.load_analyses(db, ids["gamma"], [source])
+            assert matching.fingerprint_candidates(db, source, analyses[source.id], set(), ItemStatus.found) == [found]
+            brand_source = db.get(Item, lost_brand)
+            assert matching.brand_candidates(db, brand_source, None, ItemStatus.found) == [found]
+            for item_id in (lost_serial, lost_brand):
+                candidates = matching.retrieve_candidates(db, db.get(Item, item_id))
+                assert found in [c.id for c in candidates] and all(c.college_id == ids["gamma"] for c in candidates)
+            rows = matching.matches_for(db, source)
+            assert rows[0]["item"].id == found and rows[0]["exact_identifier_match"] is True
+            raw = db.execute(text("SELECT row_to_json(a)::text FROM item_image_analyses a")).scalars().all()
+            assert not any("ab12" in r.lower() for r in raw)
+        response = client.get(f"/api/items/{lost_serial}/matches", headers=gamma_loser)
+        assert response.status_code == 200 and "ab12" not in response.text.lower()
+        assert not re.search(r"\b[0-9a-f]{64}\b", response.text)
     finally:
         if previous is None:
             app.dependency_overrides.pop(get_db, None)

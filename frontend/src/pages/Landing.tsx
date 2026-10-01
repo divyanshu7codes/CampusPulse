@@ -3,7 +3,7 @@ import { Camera, FileText, Fingerprint, Handshake, KeyRound, Lock, MailCheck, Ma
 import { HeroVisual } from '../components/landing/HeroVisual'
 import { LinkButton } from '../components/ui/Button'
 import { Skeleton } from '../components/ui/Feedback'
-import { BASE_WEIGHTS, SIGNAL_LABEL, SIGNAL_ORDER } from '../lib/items'
+import { CONTEXT_SIGNALS, ITEM_SIGNALS, MATCH_WEIGHTS, SIGNAL_LABEL } from '../lib/items'
 import { api, CollegeStats } from '../api'
 import { Link } from '../lib/router'
 import { useApp } from '../state/AppState'
@@ -48,7 +48,7 @@ function ValueStrip() {
           ))}
           <div className="value-item">
             <dt>signals compared for every match</dt>
-            <dd>5</dd>
+            <dd>8</dd>
           </div>
         </dl>
         <p className="value-note">
@@ -117,31 +117,36 @@ export default function Landing() {
           <div className="matching-copy">
             <h2>Matches that explain themselves</h2>
             <p>
-              Every possible match comes with a score and the reasons behind it. You can see whether the photo, the place or the timing drove the match before you decide to reach out.
+              Every possible match comes with a score and the reasons behind it. The score is two parts: how alike the items themselves are (photo, description, brand text, colour) and the context (category, place and time). Context alone can never make a strong match.
             </p>
             <p className="matching-small">
-              If a signal can’t be measured, for example when one report has no photo, it is left out and the remaining signals are re-weighted. Nothing is guessed.
+              If a signal can’t be measured, for example when one report has no photo, it is left out and the other signals in its group share its weight. Nothing is guessed, and serial numbers or text read from photos are never shown.
             </p>
           </div>
           <div className="weight-panel" aria-labelledby="weights-title">
-            <h3 id="weights-title">How a match score is weighted</h3>
-            <ul className="weight-list">
-              {SIGNAL_ORDER.map(key => (
-                <li key={key}>
-                  <span className="weight-name">{SIGNAL_LABEL[key]}</span>
-                  <span className="weight-track" aria-hidden="true"><span style={{ width: `${(BASE_WEIGHTS[key] / 0.32) * 100}%` }} /></span>
-                  <span className="weight-value">{Math.round(BASE_WEIGHTS[key] * 100)}%</span>
-                </li>
-              ))}
-            </ul>
-            <p className="weight-foot">Base weights before re-weighting for missing signals.</p>
+            <h3 id="weights-title">Initial matching weights</h3>
+            {([['item', 'Item similarity', ITEM_SIGNALS], ['context', 'Context', CONTEXT_SIGNALS]] as const).map(([group, label, keys]) => (
+              <div key={group} className="weight-group">
+                <p className="weight-group-head"><span>{label}</span><span>{Math.round(MATCH_WEIGHTS.groups[group] * 100)}% of the score</span></p>
+                <ul className="weight-list">
+                  {keys.map(key => (
+                    <li key={key}>
+                      <span className="weight-name">{SIGNAL_LABEL[key]}</span>
+                      <span className="weight-track" aria-hidden="true"><span style={{ width: `${MATCH_WEIGHTS[group][key] * 100}%` }} /></span>
+                      <span className="weight-value">{Math.round(MATCH_WEIGHTS[group][key] * 100)}%</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+            <p className="weight-foot">Shares within each group. These are starting weights chosen by reasoning about each signal, not trained or calibrated on real matches. An exact serial-number match lifts item similarity to at least 90%.</p>
           </div>
         </div>
         <div className="container features">
           <article className="feature">
             <Camera size={22} strokeWidth={1.7} aria-hidden="true" />
             <h3>Visual similarity</h3>
-            <p>Add a photo and it is compared with photos on other reports by colour, shape and layout. It carries the most weight of any signal.</p>
+            <p>Add a photo and it is compared with photos on other reports by colour, shape and layout, plus brand text read from it. The photo carries the most weight of any signal.</p>
           </article>
           <article className="feature">
             <MapPin size={22} strokeWidth={1.7} aria-hidden="true" />

@@ -19,8 +19,9 @@ import hmac
 import re
 import unicodedata
 
-SAFETY_VERSION = "safety-v1"
+SAFETY_VERSION = "safety-v2"  # v2: part/model numbers are model text, not unique identifiers
 MAX_TERMS = 40
+MAX_MODEL_CODE_CHARS = 20
 MAX_IDENTIFIERS = 20
 MAX_OCR_CHARS = 5000
 
@@ -71,7 +72,11 @@ _DOCUMENT_RE = re.compile(
 # Serials, asset tags and IMEIs introduced by a label: identifier (hashed), not sensitive.
 _LABELLED_IDENTIFIER_RE = re.compile(
     r"\b(?:serial(?:\s*(?:no|num|number)\b)?|s\s*/\s*n|sn|imei\s*\d?|asset(?:\s*(?:tag|id|no|code)\b)?|tag\s*no|"
-    r"service\s*tag|p\s*/\s*n)\b\s*[:#.\-]?\s*([a-z0-9](?:[a-z0-9\-/]{2,40}[a-z0-9])?)")
+    r"service\s*tag)\b\s*[:#.\-]?\s*([a-z0-9](?:[a-z0-9\-/]{2,40}[a-z0-9])?)")
+# Part and model numbers are printed on every unit of a model: model text, never a unique identifier.
+_MODEL_NUMBER_RE = re.compile(
+    r"\b(?:p\s*/\s*n|part\s*(?:no|num|number)?|model\s*(?:no|num|number)?|mfr\s*part(?:\s*no)?)\b\s*[:#.\-]?\s*"
+    r"([a-z0-9](?:[a-z0-9\-/]{0,30}[a-z0-9])?)")
 # Student and staff numbers introduced by a label: sensitive, dropped.
 _PERSON_NUMBER_RE = re.compile(
     r"\b(?:roll|enrol(?:l)?ment|student\s*id|reg(?:istration)?|admission|scholar|emp(?:loyee)?\s*(?:id|code)|"
@@ -131,12 +136,22 @@ def classify_ocr_text(raw: str) -> OcrClassification:
         result.sensitive_detected = True
         return " "
 
+    terms: list[str] = []
+
+    def take_model_number(match: re.Match) -> str:
+        value = _compact(match.group(1))
+        if not (any(ch.isalpha() for ch in value) and any(ch.isdigit() for ch in value)):
+            return match.group(0)  # "part of", "model railway": not a code, leave the words alone
+        if 2 <= len(value) <= MAX_MODEL_CODE_CHARS:
+            terms.append(value)  # shared by every unit of a model: safe model text, not an identifier
+        return " "
+
     text = _EMAIL_RE.sub(drop_sensitive, text)
+    text = _MODEL_NUMBER_RE.sub(take_model_number, text)
     text = _LABELLED_IDENTIFIER_RE.sub(take_identifier, text)
     text = _PERSON_NUMBER_RE.sub(drop_sensitive, text)
     text = _LONG_DIGITS_RE.sub(drop_sensitive, text)
 
-    terms: list[str] = []
     for token in _TOKEN_RE.findall(text):
         result.token_count += 1
         compact = _compact(token)

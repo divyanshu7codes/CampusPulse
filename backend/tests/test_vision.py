@@ -295,7 +295,7 @@ def test_upload_analyses_in_background_and_never_persists_raw_or_sensitive_text(
     assert len(row.identifier_hashes) == 1 and len(row.identifier_hashes[0]) == 64
     assert row.identifier_hashes[0] == identifier_hash(settings.image_identifier_hash_secret, 1, "AB12-CD345678")
     assert row.search_text == "red milton thermosteel 750ml"
-    assert row.analyzer_version.startswith("vision-v1;colors-v1;ocr=fake;safety-v1;attr=none")
+    assert row.analyzer_version.startswith("vision-v1;colors-v1;ocr=fake;safety-v2;attr=none")
     blob = row_blob(row)
     for fragment in FORBIDDEN:
         assert fragment not in blob
@@ -498,8 +498,10 @@ def _match_pair(found_text, lost_text, color="red"):
     return finder, loser, found, lost
 
 
-def test_matching_scores_are_identical_with_and_without_analysis():
+def test_analysis_adds_photo_signals_without_changing_the_base_signals():
+    # Phase 9 deliberately lets analysis influence the score (Phase 8 kept it informational).
     finder, loser, found, lost = _match_pair(SENSITIVE_OCR, "Milton bottle S/N AB12-CD345678")
+    base = ("image", "text", "category", "location", "time")
 
     def snapshot():
         with Session() as db:
@@ -509,20 +511,26 @@ def test_matching_scores_are_identical_with_and_without_analysis():
     with_analysis = snapshot()
     api_rows = client.get(f"/api/items/{lost['id']}/matches", headers=auth(loser)).json()
     assert [(r["item"]["id"], r["score"], r["signals"], r["weights"], r["confidence"]) for r in api_rows] == with_analysis
+    assert with_analysis[0][2]["color"] == 1.0 and with_analysis[0][2]["ocr"] is not None
     with Session() as db:
         for row in db.scalars(select(ItemImageAnalysis)).all():
             db.delete(row)
         db.commit()
-    assert snapshot() == with_analysis
-    assert set(with_analysis[0][2]) == {"image", "category", "text", "location", "time"}  # no new signals
+    without = snapshot()
+    assert [{k: r[2][k] for k in base} for r in without] == [{k: r[2][k] for k in base} for r in with_analysis]
+    assert all(r[2]["ocr"] is None and r[2]["color"] is None and r[2]["attributes"] is None for r in without)
+    assert sum(without[0][3].values()) == pytest.approx(1.0) and "ocr" not in without[0][3]
 
 
 def test_match_evidence_explains_without_revealing_text_or_identifiers():
     finder, loser, found, lost = _match_pair(SENSITIVE_OCR, "Milton bottle S/N AB12-CD345678")
     response = client.get(f"/api/items/{lost['id']}/matches", headers=auth(loser))
     match = next(row for row in response.json() if row["item"]["id"] == found["id"])
-    assert match["evidence"] == ["Both photos are mostly red", "Both photos show matching visible text",
-                                 "Both photos show the same identifying code", "Both items have the same category"]
+    assert match["evidence"] == ["Both photos show the same identifying code", "Strong visual similarity",
+                                 "Both photos are mostly red", "Both photos show matching visible text",
+                                 "Both items have the same category", "Reported at the same spot",
+                                 "Reported within an hour of each other"]
+    assert match["exact_identifier_match"] is True and match["item_similarity"] >= 0.9
     text = response.text.lower()
     hashes = analysis_row(found["id"]).identifier_hashes
     for fragment in FORBIDDEN + ("milton", "thermosteel", *hashes):
@@ -535,7 +543,10 @@ def test_match_evidence_needs_finished_analysis_on_both_sides():
         db.delete(db.scalar(select(ItemImageAnalysis).where(ItemImageAnalysis.item_id == found["id"])))
         db.commit()
     match = client.get(f"/api/items/{lost['id']}/matches", headers=auth(loser)).json()[0]
-    assert match["evidence"] == ["Both items have the same category"]
+    # No colour or text evidence without both analyses; vector, category, place and time still explain.
+    assert match["evidence"] == ["Strong visual similarity", "Both items have the same category",
+                                 "Reported at the same spot", "Reported within an hour of each other"]
+    assert match["signals"]["color"] is None
 
 
 def test_search_uses_safe_photo_terms_and_stays_college_scoped():

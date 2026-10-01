@@ -98,9 +98,27 @@ Vector columns are nullable to preserve existing reports. SQLite stores vectors 
 
 ## Matching and AI providers
 
-Each candidate gets component scores for image, text, category, location, and time. Configured base weights are 32%, 18%, 18%, 17%, and 15%, respectively. If a signal is unavailable, it is omitted and the remaining weights are renormalized. The API returns component scores and effective weights alongside the final deterministic weighted score and confidence label.
+The score has two explainable groups (`backend/app/matching.py`):
 
-Candidate retrieval considers the opposite report type, pgvector nearest neighbors, PostGIS proximity, and a recent-report fallback. SQLite uses a bounded portable candidate pool. Vectors are compared only when their provider identities are compatible; text falls back to lexical overlap when vector provenance is unavailable or incompatible.
+```text
+FINAL = 0.65 × ITEM SIMILARITY + 0.35 × CONTEXT
+ITEM SIMILARITY: photo 0.35 · description 0.25 · brand/model text (OCR) 0.15 · colour 0.10 · object type (CLIP) 0.05
+CONTEXT:         category 0.40 · location 0.35 · time 0.25
+```
+
+**These are initial heuristic weights**, chosen by reasoning about each signal. They are not trained, calibrated or statistically validated: there is no labelled evaluation data yet (see Known limitations).
+
+- A signal that cannot be measured is `None` and is left out; weights are renormalised **within its group only**. Missing information is never scored as a mismatch. Description, category, location and time always exist; photo, brand text, colour and object type need photos and finished analyses.
+- *Category*: equal categories score 1.0, but **"Other" vs "Other" scores 0.5**, because it says little about the item.
+- *Colour*: weighted overlap Σmin(a,b)·w / Σmax(a,b)·w of the stored colour shares, with partial credit for neighbouring colours (navy↔blue 0.7; gray↔white, beige↔brown, beige↔white, pink↔red, teal↔blue, teal↔green 0.5; gray↔black 0.4). White and gray count half (usually background), and agreement made only of white/gray is capped at 0.5.
+- *Brand/model text*: weighted overlap of safe OCR terms (brand words and model codes 1.0, general words 0.3), both photo-to-photo and photo-to-the-other-report's own safe words ("Milton steel bottle" vs a photo reading MILTON Thermosteel 750ml). A report that names no brand is not evidence against one.
+- *Object type*: CLIP labels only when both photos have labels from the same provider; materials count only at ≥ 0.45 confidence on both sides.
+- *Identifier fingerprints* are not a weighted signal: an exact match of keyed fingerprints on two finished, current-photo analyses in the same college lifts item similarity to at least 0.90. Different or one-sided fingerprints change nothing; a fingerprint found on 3+ items in a college is treated as a shared code and ignored; part numbers (`P/N`, `Model No`) are model text, not identifiers. Comparison is server-side only; fingerprints are never returned or logged.
+- **Confidence**: high needs score ≥ 0.72 **and** (item similarity ≥ 0.60 or an exact identifier match), so category, place and time alone can never make a strong match. Medium is ≥ 0.48. Matches are listed from 0.18, ranked by score, then distance, then id (top 10).
+
+Candidate retrieval (always the same college, opposite open status): pgvector nearest neighbours for photo and text vectors, PostGIS proximity (50 km), the 100 newest reports, **exact fingerprint candidates** and **brand/model-word candidates** (report text or a current photo's safe search text). With pgvector ≥ 0.8 each query runs with `SET LOCAL hnsw.ef_search = 100` and `hnsw.iterative_scan = relaxed_order`, so the HNSW index keeps scanning until enough rows pass the college/status/provider filters (without it, only about 40 global neighbours are examined before filtering and valid candidates can be missed); older pgvector keeps the plain query. SQLite uses the 500 newest reports plus the fingerprint (checked in Python) and brand-word sources. Vectors are compared only when their provider identities are compatible; text falls back to lexical overlap when vector provenance is unavailable or incompatible.
+
+The match API returns the score, `item_similarity`, `context_similarity`, every signal with a label, effective weight and strength (strong ≥ 0.75, moderate ≥ 0.50, weak), `exact_identifier_match` (a boolean) and plain evidence such as "Strong visual similarity", "Both photos are mostly black", "Brand text matches the report", "Both photos show the same identifying code", "About 180 m apart" and "Reported about 2 days apart". Evidence never quotes OCR words, serials, fingerprints or the private verification question.
 
 `AI_PROVIDER=offline` uses a deterministic, handcrafted image descriptor based on color, coarse layout, and edge features, plus a local feature-hashed text vector with common item synonyms. **The offline descriptor is not a trained AI vision model.** It supports a no-key demo path, but its scores should be tuned against labeled campus examples.
 
@@ -167,7 +185,7 @@ Who sees what:
 
 Lifecycle: a new or replaced photo resets the row to `pending` in the same transaction, and a late result for an older photo is discarded. When a claim is approved and the item is resolved, its OCR terms, fingerprints, text count and sensitive flag are deleted and search text is rebuilt from colours and labels only; re-analysing a resolved item never stores text again. Old photo files are still not deleted when replaced.
 
-**Matching is unchanged in this phase**: scores, signals, weights, thresholds, candidate retrieval and the 0.72 notification threshold do not use any of this yet, and analysis never sends notifications. A later phase will turn this evidence into scoring signals.
+Matching uses this evidence (colour, brand text, object type and fingerprints; see Matching and AI providers). Match notifications for a newly uploaded photo wait until its analysis has finished (done, failed or skipped) and then run once. BackgroundTasks run inside the API process, so a restart while a photo is pending leaves its row `pending` (and its notifications unsent); `images analyze --missing-only` is the recovery step.
 
 Analyse photos uploaded before this feature (or re-run after changing OCR/labels):
 
@@ -177,7 +195,7 @@ docker compose exec api python -m app.cli images analyze --missing-only   # only
 docker compose exec api python -m app.cli images analyze --college default
 ```
 
-The command is safe to repeat (one row per item, upserted), prints only ids, statuses and counts, and never crosses colleges.
+The command is safe to repeat (one row per item, upserted), prints only ids, statuses and counts, and never crosses colleges. It sends **no** match notifications unless `--notify` is given (the pair key still prevents duplicates).
 
 **Optional CLIP labels.** The normal API image has no torch. To add CPU-only CLIP (about 1.4 GB more image, about 1.5 GB RAM when loaded; the CUDA build is never installed and the build fails if it is):
 
@@ -195,7 +213,7 @@ Notifications are created only by the server (`backend/app/notifications.py`), s
 
 | Type | When | Recipient |
 |---|---|---|
-| `MATCH_FOUND` | A new report, or a new photo on a report, gives a match scored ≥ 0.72 (the existing "high" confidence) | Owner of the existing counterpart report (never the new report's owner, never a self-match) |
+| `MATCH_FOUND` | A new report, or a new photo once its analysis has finished, gives a high-confidence match: score ≥ 0.72 **and** item similarity ≥ 0.60 or an exact identifier match. Nothing is sent while the photo's analysis is pending. | Owner of the existing counterpart report (never the new report's owner, never a self-match) |
 | `CLAIM_SUBMITTED` | A claim is left pending (correct answer, or no private question). Wrong answers do not notify. | Item owner (not college admins) |
 | `CLAIM_APPROVED` | A claim is approved | Claimant |
 | `CLAIM_REJECTED` | A claim is declined, or closed because another claim was approved | Claimant |
@@ -210,7 +228,7 @@ Each (recipient, dedupe key) can exist only once, so retries and repeated match 
 - `POST /api/auth/verify-email/send` (signed in, unverified allowed; `202`, or `429` + `Retry-After`), `POST /api/auth/verify-email/confirm` (public; body `{"token": "…"}`)
 - `GET /api/items?status=&category=&q=` (`q` also searches safe photo details), `GET /api/items/{id}`, `POST /api/items`, `POST /api/items/{id}/image` (members only, college-scoped; photo analysis runs after the response)
 - `GET /api/items/{id}/image-analysis` (report owner or college admin only; safe fields only)
-- `GET /api/items/{id}/matches` (scores unchanged, plus an explanatory `evidence` list), `GET /api/stats` (members only, college-scoped)
+- `GET /api/items/{id}/matches` (score, item/context similarity, labelled signals, effective weights, `exact_identifier_match` and plain `evidence`), `GET /api/stats` (members only, college-scoped)
 - `GET /api/items/{id}/claim-question`, `POST /api/items/{id}/claims`
 - `GET /api/claims`, `PATCH /api/claims/{id}` (owner/admin review)
 - `GET /api/dashboard` (admin of the user's own college), `GET /health`
@@ -225,10 +243,10 @@ No demo account or personal-looking seed data is inserted automatically. First c
 ### Automated checks
 
 - Python compilation (`compileall`): passed.
-- Backend test suite (Windows, no Tesseract): **143 passed, 7 skipped** (including 27 two-college isolation tests, 23 notification tests, 28 email-verification tests, 22 photo-analysis tests and 18 migration tests). Skipped: the 5 PostgreSQL tests (need `TEST_POSTGRES_ADMIN_URL`), the real-Tesseract test (needs the binary) and the CLIP test (needs `RUN_CLIP_TESTS=1` and the weights).
-- Same suite inside the API Docker image against the Compose PostgreSQL: **149 passed, 1 skipped** (CLIP), including the real-Tesseract OCR test and **5 PostgreSQL tests** (notifications, email verification and photo analysis on PostgreSQL). They create and drop their own `campuspulse_test_*` database.
+- Backend test suite (Windows, no Tesseract): **161 passed, 8 skipped** (including 27 two-college isolation tests, 23 notification tests, 28 email-verification tests, 22 photo-analysis tests, 18 Phase 9 matching tests and 18 migration tests). Skipped: the 6 PostgreSQL tests (need `TEST_POSTGRES_ADMIN_URL`), the real-Tesseract test (needs the binary) and the CLIP test (needs `RUN_CLIP_TESTS=1` and the weights).
+- Same suite inside the API Docker image against the Compose PostgreSQL: **168 passed, 1 skipped** (CLIP), including the real-Tesseract OCR test and **6 PostgreSQL tests** (notifications, email verification, photo analysis, and iterative HNSW retrieval proving that a same-college neighbour hidden behind 300 closer rows of another college is missed without `hnsw.iterative_scan` and found with it). They create and drop their own `campuspulse_test_*` database.
 - Optional CLIP build: `images clip-check` and the CLIP integration test ran real CPU inference in Docker (torch 2.14.1+cpu, no CUDA, 512-dimensional vector). Label quality on real campus photos has not been evaluated.
-- Matching tests: **6 passed**.
+- Matching tests: the original 6 plus 18 Phase 9 tests (formula, groups, identifiers, colour, OCR, CLIP, missing data, retrieval, ranking, thresholds, notification timing and privacy). Eight deliberate mutations of key guards (gate, shared fingerprints, pending skip, college filter, backfill notify, "Other", background cap, identifier lift) were each caught.
 - TypeScript check (`npm exec -- tsc --noEmit`): passed.
 - Docker Compose configuration validation: passed.
 - SQLite migrations and PostgreSQL DDL compilation checks cover the migration chain, geography, vector columns, and HNSW index definitions.
@@ -253,7 +271,8 @@ This verification describes a college/resume MVP and does not certify the applic
 
 ## Known limitations
 
-- Matching weights are initial heuristics and need evaluation with labeled, campus-specific examples.
+- Matching weights (0.65/0.35 and the per-signal shares) are initial heuristics, not trained or calibrated: there is no labelled evaluation data yet (the live data has 6 items and one usable positive pair). A future evaluation set could pair approved claims with the claimant's own lost report, add "This is mine / Not mine" feedback on match cards, and photograph a few dozen real objects twice; weights should only change after measuring precision at the top results and at the notification threshold.
+- Notifications are sent once per pair: a pair whose score later rises is not re-notified. Different fingerprints are not used as negative evidence (OCR misreads are common). A restart while a photo is pending delays its notifications until `images analyze --missing-only` runs.
 - Offline image features are lightweight similarity signals and do not recognize item semantics like a trained image model.
 - Campus coordinates in the form are examples; map-based location selection/geocoding is not included.
 - Email ownership is verified by link, but there is no email-change flow, no cleanup of unverified accounts that claim someone else's address, and no OTP alternative. Join codes have no rate limiting beyond slow hashing, and registration still reports when an email is already registered.

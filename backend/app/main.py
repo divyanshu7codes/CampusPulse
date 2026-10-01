@@ -24,7 +24,6 @@ from app.schemas import (ClaimCreate, ClaimOut, ClaimQuestionOut, ClaimReceipt, 
 from app import notifications, verification
 from app.vision import ImageIntelligenceService
 from app.vision import store as vision_store
-from app.vision.evidence import analyses_for, match_evidence
 from app.security import create_token, hash_password, hash_verification_answer, verify_password, verify_verification_answer
 from app.tenancy import (CODE_POLICIES, DOMAIN_POLICIES, claims_in_college, college_admin, current_member, ensure_same_college,
                          get_claim_for_user, get_item_for_user, items_in_college, membership_allowed, registration_open,
@@ -229,8 +228,8 @@ async def upload_image(item_id: int, background_tasks: BackgroundTasks, image: U
         stored_path.unlink(missing_ok=True)
         db.rollback()
         raise
-    notifications.safe_notify_matches(db, item)  # the photo can change scores; duplicates are skipped
-    # OCR, colours and labels run after the response; a failure never affects this upload.
+    # OCR, colours and labels run after the response; a failure never affects this upload. Match
+    # notifications wait for that analysis (done, failed or skipped) instead of firing now.
     background_tasks.add_task(vision_store.analyze_in_background, db, item.id, item.college_id, item.image_path)
     return item
 
@@ -250,9 +249,7 @@ def get_matches(item_id: int, db: Session = Depends(get_db), user: User = Depend
     matches = matches_for(db, item)
     # Final defensive check: drop anything that is not in the requesting user's college.
     safe = [match for match in matches if match["item"].college_id == user.college_id == item.college_id]
-    analyses = analyses_for(db, user.college_id, [item, *(match["item"] for match in safe)])
-    return [{**match, "item": ItemOut.model_validate(match["item"]),
-             "evidence": match_evidence(item, match["item"], analyses)} for match in safe]
+    return [{**match, "item": ItemOut.model_validate(match["item"])} for match in safe]
 
 
 @app.get("/api/items/{item_id}/claim-question", response_model=ClaimQuestionOut)

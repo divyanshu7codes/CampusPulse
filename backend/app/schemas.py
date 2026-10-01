@@ -97,15 +97,41 @@ class ItemOut(BaseModel):
     created_at: datetime
 
 
+class SignalDetail(BaseModel):
+    key: str
+    label: str
+    group: Literal["item", "context"]
+    value: float | None
+    weight: float
+    strength: Literal["strong", "moderate", "weak"] | None
+
+
+class GroupDetail(BaseModel):
+    key: Literal["item", "context"]
+    label: str
+    score: float | None
+    strength: Literal["strong", "moderate", "weak"] | None
+    weight: float
+
+
 class MatchOut(BaseModel):
+    """score = 0.65 * item_similarity + 0.35 * context_similarity (initial heuristic weights).
+
+    Never contains OCR words, identifier values or fingerprints: identifier agreement is a boolean.
+    """
     item: ItemOut
     score: float
     distance_meters: float
     time_difference_hours: float
+    item_similarity: float | None
+    context_similarity: float
+    exact_identifier_match: bool
     signals: dict[str, float | None]
-    weights: dict[str, float]
+    weights: dict[str, float]  # effective share of each available signal in the final score
+    signal_details: list[SignalDetail]
+    groups: list[GroupDetail]
     confidence: Literal["high", "medium", "low"]
-    # Plain-language agreement from photo analysis; explanatory only, never part of the score.
+    # Plain-language agreement statements built from the same signals as the score.
     evidence: list[str] = []
 
 

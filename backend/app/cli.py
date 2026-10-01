@@ -11,7 +11,7 @@ Run from backend/ (uses DATABASE_URL like the API):
     python -m app.cli admins list [--college <slug>]
     python -m app.cli admins grant <email>
     python -m app.cli admins revoke <email>
-    python -m app.cli images analyze [--missing-only] [--college <id|slug>]
+    python -m app.cli images analyze [--missing-only] [--college <id|slug>] [--notify]
     python -m app.cli images clip-check
 
 Nothing here guesses a real college or domain: every value is supplied by the operator.
@@ -206,7 +206,8 @@ def images_analyze(db, args) -> None:
     college = _college_by_id_or_slug(db, args.college) if args.college else None
     service = ImageIntelligenceService()
     print(f"Analyzer {service.analyzer_version}" + (f"; college {college.slug}" if college else "; all colleges"))
-    outcomes = backfill(db, college_id=college.id if college else None, missing_only=args.missing_only, service=service)
+    outcomes = backfill(db, college_id=college.id if college else None, missing_only=args.missing_only, service=service,
+                        notify=args.notify)
     if not outcomes:
         print("No items with photos.")
     totals: dict[str, int] = {}
@@ -290,6 +291,8 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--missing-only", action="store_true",
                          help="Skip items whose current photo already has a finished analysis")
     analyze.add_argument("--college", help="College id or slug; default is every college, one item at a time")
+    analyze.add_argument("--notify", action="store_true",
+                         help="Also send match notifications for analysed items (off by default: no surprise alerts)")
     analyze.set_defaults(handler=images_analyze)
     clip_check = images.add_parser("clip-check", help="Run one real CLIP inference to prove the optional build works")
     clip_check.set_defaults(handler=images_clip_check)

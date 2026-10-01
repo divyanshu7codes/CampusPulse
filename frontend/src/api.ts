@@ -4,7 +4,11 @@ export type College = { id:number; slug:string; name:string; center_latitude:num
 export type CollegeOption = { id:number; slug:string; name:string; email_domains:string[]; requires_email_domain:boolean; requires_join_code:boolean; accepts_join_code:boolean }
 export type CollegeStats = { reports:number; open_lost:number; open_found:number; returned:number }
 export type Item = { id:number; college_id:number; owner_id:number; status:'lost'|'found'|'resolved'; title:string; description:string; category:string; location_name:string; latitude:number; longitude:number; occurred_at:string; image_path:string|null; image_metadata:Record<string,unknown>; created_at:string }
-export type Match = { item:Item; score:number; distance_meters:number; time_difference_hours:number; signals:Record<string,number|null>; weights:Record<string,number>; confidence:'high'|'medium'|'low'; evidence?:string[] }
+export type Strength = 'strong'|'moderate'|'weak'
+export type MatchSignal = { key:string; label:string; group:'item'|'context'; value:number|null; weight:number; strength:Strength|null }
+export type MatchGroup = { key:'item'|'context'; label:string; score:number|null; strength:Strength|null; weight:number }
+/** score = 0.65 × item similarity + 0.35 × context (initial heuristic weights). Never contains OCR text or fingerprints. */
+export type Match = { item:Item; score:number; distance_meters:number; time_difference_hours:number; item_similarity:number|null; context_similarity:number; exact_identifier_match:boolean; signals:Record<string,number|null>; weights:Record<string,number>; signal_details:MatchSignal[]; groups:MatchGroup[]; confidence:'high'|'medium'|'low'; evidence:string[] }
 /** Owner/admin view of a photo analysis: safe derived details only (never raw text, codes or fingerprints). */
 export type ImageAnalysis = { item_id:number; status:'none'|'pending'|'done'|'failed'|'skipped'; analyzer_version:string|null; error_code:string|null; colors:{name:string; share:number}[]; labels:{kind:string; label:string; confidence:number}[]; text_terms:string[]; visible_text_found:boolean; identifier_count:number; sensitive_text_detected:boolean; text_cleared:boolean; updated_at:string|null }
 export type ClaimQuestion = { question:string|null; required:boolean }
