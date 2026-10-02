@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#f6f7f3" />
+  <meta name="robots" content="noindex" />
+  <title>Offline · CampusPulse</title>
+  <!-- Served by the service worker when a page can't be loaded. Static on purpose: no app code, no fonts,
+       no requests, no account or report data. -->
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; }
+    body {
+      min-height: 100vh; min-height: 100dvh; display: grid; place-items: center;
+      padding: max(24px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) max(24px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
+      background: #f6f7f3; color: #18221c;
+      font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    main { width: 100%; max-width: 420px; padding: 32px 24px; text-align: center; background: #ffffff; border: 1px solid #e2e6dd; border-radius: 12px; }
+    svg { display: block; margin: 0 auto 16px; }
+    h1 { margin: 0 0 8px; font-size: 22px; line-height: 1.25; }
+    p { margin: 0 0 24px; color: #4b5850; }
+    button { min-height: 44px; padding: 0 24px; border: 0; border-radius: 8px; background: #1f4d3a; color: #ffffff; font: inherit; font-weight: 600; cursor: pointer; }
+    button:hover { background: #1b4432; }
+    button:focus-visible { outline: 2px solid #2f7d57; outline-offset: 2px; }
+  </style>
+</head>
+<body>
+  <main>
+    <svg width="48" height="48" viewBox="0 0 32 32" aria-hidden="true">
+      <rect width="32" height="32" rx="8" fill="#1f4d3a" />
+      <path d="M16 6.5c-4.1 0-7.2 3-7.2 7 0 5.2 7.2 12 7.2 12s7.2-6.8 7.2-12c0-4-3.1-7-7.2-7Z" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round" />
+      <path d="M10.6 13.6h2.6l1.5-2.6 2.4 5 1.4-2.4h2.9" fill="none" stroke="#9fd6a8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+    <h1>You’re offline</h1>
+    <p role="status">You’re offline. Reconnect and try again.</p>
+    <button type="button" onclick="location.reload()">Try again</button>
+  </main>
+</body>
+</html>

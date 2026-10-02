@@ -2,6 +2,7 @@ import { ReactElement, useEffect, useRef } from 'react'
 import { BottomNav } from './components/layout/BottomNav'
 import { Footer } from './components/layout/Footer'
 import { Navbar } from './components/layout/Navbar'
+import { OfflineBanner } from './components/layout/OfflineBanner'
 import { ToastRegion } from './components/ui/Feedback'
 import { matchPath, navigate, useLocation } from './lib/router'
 import Admin from './pages/Admin'
@@ -83,6 +84,7 @@ function Shell() {
           loading state and then jumps away when the page renders. Added afterwards at its natural position. */}
       {!isAuth && !sessionLoading && <Footer />}
       {!isAuth && <BottomNav />}
+      <OfflineBanner />
       <ToastRegion />
     </div>
   )

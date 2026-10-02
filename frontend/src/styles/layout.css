@@ -82,6 +82,26 @@
   html { scroll-padding-bottom: calc(var(--bottom-nav-h) + var(--safe-bottom) + 16px); }
 }
 
+/* ===== Connection status (OfflineBanner) ============================= */
+/* Informational only: never intercepts taps. Sits where toasts sit (above the bottom bar on phones, above the
+   safe area elsewhere) and pushes any toast up while visible. Below the drawer (1100) and modals (1200). */
+.offline-banner {
+  position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(var(--s-6) + var(--safe-bottom)); z-index: 1000;
+  display: flex; align-items: center; justify-content: center; gap: var(--s-2); width: max-content; max-width: calc(100vw - 32px);
+  padding: var(--s-2) var(--s-4); border-radius: var(--r-lg); border: 1px solid; box-shadow: var(--shadow-2);
+  font-size: var(--text-sm); font-weight: 600; line-height: 1.4; text-align: center; pointer-events: none;
+}
+.offline-banner svg { flex: none; }
+.offline-banner:empty { position: fixed; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); border: 0; box-shadow: none; }
+.offline-banner-offline { background: var(--warning-100); border-color: #efd7a6; color: var(--warning-700); }
+.offline-banner-back { background: var(--success-100); border-color: #bcdcc7; color: var(--success-700); }
+/* Toasts move up by enough for a banner that wraps to two lines (narrowest phones) plus a gap. */
+.offline-banner.is-visible ~ .toast-region { bottom: calc(var(--s-6) + var(--safe-bottom) + var(--s-16)); }
+@media (max-width: 640px) {
+  .app-with-bottom-nav .offline-banner { bottom: calc(var(--bottom-nav-h) + var(--safe-bottom) + var(--s-3)); }
+  .app-with-bottom-nav .offline-banner.is-visible ~ .toast-region { bottom: calc(var(--bottom-nav-h) + var(--safe-bottom) + var(--s-3) + var(--s-16)); }
+}
+
 /* ===== Footer ======================================================== */
 .site-footer { background: var(--forest-950); color: #c5d1c8; padding: var(--s-16) 0 calc(var(--s-8) + var(--safe-bottom)); }
 .footer-grid { display: grid; grid-template-columns: 1.6fr repeat(3, 1fr); gap: var(--s-10); }
