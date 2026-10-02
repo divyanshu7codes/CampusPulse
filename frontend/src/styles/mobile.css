@@ -48,6 +48,10 @@
   .photo-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--s-2); }
   .photo-action { white-space: normal; text-align: center; line-height: 1.2; }
 
+  /* Location: "Move map" and "Use my location" share a full-width row under the hint. */
+  .location-picker-actions { width: 100%; }
+  .location-picker-actions .btn { flex: 1 1 140px; }
+
   /* Map controls */
   .leaflet-touch .leaflet-bar a { width: var(--tap); height: var(--tap); line-height: var(--tap); }
   .leaflet-container a.leaflet-popup-close-button { width: var(--tap); height: var(--tap); font: 22px/var(--tap) Tahoma, Verdana, sans-serif; }

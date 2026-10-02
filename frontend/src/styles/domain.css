@@ -88,6 +88,15 @@
 .location-picker { display: grid; gap: var(--s-3); }
 .location-picker-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); flex-wrap: wrap; }
 .location-picker.field-invalid .map-frame { border-color: var(--danger-700); }
+.location-picker-actions { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+/* Location status (live region). Kept in the accessibility tree but out of the layout while empty. */
+.location-status { display: flex; align-items: flex-start; gap: var(--s-2); padding: var(--s-2) var(--s-3); border-radius: var(--r-md); font-size: var(--text-sm); line-height: 1.45; }
+.location-status svg { flex: none; margin-top: 2px; }
+.location-status:empty { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.location-status-info { background: var(--info-100); color: var(--info-700); }
+.location-status-success { background: var(--success-100); color: var(--success-700); }
+.location-status-warning { background: var(--warning-100); color: var(--warning-700); }
+.map-picker.is-panning { border-color: var(--forest-500); box-shadow: 0 0 0 2px var(--forest-500); }
 .coords-details summary { cursor: pointer; font-size: var(--text-sm); font-weight: 600; color: var(--forest-600); width: max-content; }
 .coord-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s-3); margin-top: var(--s-3); }
 
