@@ -2,6 +2,8 @@ from datetime import datetime
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr, field_validator, model_validator
 
+from app.audit import CLAIM_ESCALATE_REASONS, CLAIM_REOPEN_REASONS, CLAIM_RESOLVE_REASONS
+
 
 class RegisterIn(BaseModel):
     name: str = Field(min_length=2, max_length=100)
@@ -327,6 +329,88 @@ class ListingModerationIn(BaseModel):
 class ListingReportReviewIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: Literal["resolved", "dismissed"]
+
+
+ClaimModerationAction = Literal["reopen", "escalate", "resolve_escalation"]
+CLAIM_MODERATION_REASONS = {"reopen": CLAIM_REOPEN_REASONS, "escalate": CLAIM_ESCALATE_REASONS,
+                            "resolve_escalation": CLAIM_RESOLVE_REASONS}
+
+
+def _plain_note(value: str | None) -> str | None:
+    """Plain text, whitespace collapsed; control characters dropped. Never rendered as HTML by the API."""
+    if not value:
+        return None
+    cleaned = "".join(ch for ch in value if ch.isprintable() or ch.isspace())
+    return " ".join(cleaned.split()) or None
+
+
+class ClaimModerationIn(BaseModel):
+    """One admin claim-moderation action. Only these fields are accepted."""
+    model_config = ConfigDict(extra="forbid")
+    action: ClaimModerationAction
+    reason: str = Field(min_length=1, max_length=40)
+    note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("note")
+    @classmethod
+    def normalize_note(cls, value):
+        return _plain_note(value)
+
+    @model_validator(mode="after")
+    def reason_fits_action(self):
+        if self.reason not in CLAIM_MODERATION_REASONS[self.action]:
+            raise ValueError(f"reason must be one of: {', '.join(CLAIM_MODERATION_REASONS[self.action])}")
+        return self
+
+
+class AdminClaimOut(BaseModel):
+    """A claim as moderators see it: lifecycle and review flags only (no message, answer or contact details)."""
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    item_id: int
+    claimant_id: int
+    status: Literal["pending", "approved", "rejected"]
+    review_status: Literal["normal", "escalated"]
+    verification_passed: bool | None
+    reviewed_by_id: int | None
+    reviewed_at: datetime | None
+    created_at: datetime
+
+
+class ClaimHistoryEntryOut(BaseModel):
+    """One audit event about a claim, with the admin's note if one was recorded."""
+    id: int
+    action: str
+    actor_type: str
+    actor_id: int | None
+    details: dict[str, str | int | bool]
+    note: str | None
+    created_at: datetime
+
+
+class TrustSignalsOut(BaseModel):
+    """Concrete activity counts from this college's records. Not a score, rating or prediction."""
+    claims_submitted: int
+    claims_pending: int
+    claims_approved: int
+    claims_rejected: int
+    claims_failed_verification: int
+    claims_escalated: int
+    listings_posted: int
+    listings_hidden: int
+    reports_against_listings: int
+    open_reports_against_listings: int
+    reports_submitted: int
+    reports_submitted_dismissed: int
+
+
+class TrustSummaryOut(BaseModel):
+    kind: Literal["activity_signals"] = "activity_signals"
+    user_id: int
+    account_status: Literal["active", "suspended"]
+    email_verified: bool
+    is_admin: bool
+    signals: TrustSignalsOut
 
 
 class UnreadCountOut(BaseModel):

@@ -17,9 +17,10 @@ from app.ai import get_image_provider, sanitize_uploaded_image
 from app.config import settings
 from app.db import Base, engine, get_db
 from app.matching import matches_for
-from app.models import (Claim, ClaimStatus, College, Item, ItemStatus, ListingReport, MembershipPolicy, ModerationStatus, User,
-                        UserStatus)
-from app.schemas import (AdminAuditEventOut, AdminListingReportOut, AdminUserOut, AdminUserStatusIn, ClaimCreate,
+from app.models import (AdminAuditEvent, Claim, ClaimModerationNote, ClaimStatus, College, Item, ItemStatus, ListingReport,
+                        MembershipPolicy, ModerationStatus, User, UserStatus)
+from app.schemas import (AdminAuditEventOut, AdminClaimOut, AdminListingReportOut, AdminUserOut, AdminUserStatusIn,
+                         ClaimCreate, ClaimHistoryEntryOut, ClaimModerationIn, TrustSummaryOut,
                          ListingModerationIn, ListingReportIn, ListingReportReceipt, ListingReportReviewIn, ModeratedItemOut, ClaimOut, ClaimQuestionOut, ClaimReceipt, ClaimReview, CollegePublic, CollegeStats,
                          DashboardOut, ImageAnalysisOut, ItemCreate, ItemOut, LoginIn, MatchOut, NotificationOut, ReadAllIn, ReadAllOut,
                          RegisterIn, TokenOut, UnreadCountOut, UserOut, VerificationConfirmIn, VerificationConfirmOut,
@@ -566,6 +567,115 @@ def admin_moderate_item(item_id: int, payload: ListingModerationIn, db: Session 
     db.commit()
     db.refresh(item)
     return item
+
+
+# --- claim moderation and trust/safety signals --------------------------------------------------
+# Admin tools next to (never replacing) the owner/admin review in PATCH /api/claims/{id}:
+# - reopen: a rejected claim goes back to pending, only while its listing is still found and not hidden, and only
+#   if the claimant has no other pending claim on it. Sibling claims are never reopened.
+# - escalate / resolve_escalation: claims.review_status flags a claim for extra manual review. It never approves or
+#   rejects anything, and claimants never see it.
+# History is the claim's audit events (approve, reject, auto_reject, reopen, escalate, escalation_resolve), each with
+# the admin's note if one was written. Notes are stored in claim_moderation_notes, never in audit details. No
+# notifications are sent for these actions (no existing type fits; admin notes must not reach claimants).
+CLAIM_HISTORY_MAX_PAGE = 100
+
+
+@app.get("/api/admin/claims/{claim_id}", response_model=AdminClaimOut)
+def admin_get_claim(claim_id: int, db: Session = Depends(get_db), admin: User = Depends(college_admin)):
+    return get_claim_for_user(db, claim_id, admin)  # 404 outside the admin's college
+
+
+@app.patch("/api/admin/claims/{claim_id}", response_model=AdminClaimOut)
+def admin_moderate_claim(claim_id: int, payload: ClaimModerationIn, db: Session = Depends(get_db),
+                         admin: User = Depends(college_admin)):
+    """Reopen a rejected claim, or escalate / resolve an escalation. Repeating a review flag is a no-op."""
+    claim_ref = get_claim_for_user(db, claim_id, admin)
+    item = get_item_for_user(db, claim_ref.item_id, admin, for_update=True)  # same lock order as claim review
+    claim = get_claim_for_user(db, claim_id, admin, for_update=True)
+    if payload.action == "reopen":
+        if claim.status != ClaimStatus.rejected:
+            raise HTTPException(409, "Only rejected claims can be reopened")
+        if item.moderation_status != ModerationStatus.active.value:
+            raise HTTPException(409, "Claims on a hidden listing can't be reopened")
+        if item.status != ItemStatus.found:
+            raise HTTPException(409, "This report is no longer open for claims")
+        other_pending = db.scalar(select(Claim.id).where(Claim.item_id == item.id, Claim.claimant_id == claim.claimant_id,
+                                                         Claim.status == ClaimStatus.pending, Claim.id != claim.id))
+        if other_pending:
+            raise HTTPException(409, "The claimant already has a pending claim for this report")
+        claim.status = ClaimStatus.pending
+        claim.reviewed_by_id = None  # pending again: the earlier review stays in the history
+        claim.reviewed_at = None
+        action, previous, new = "claim.reopen", "rejected", "pending"
+    else:
+        previous = claim.review_status
+        new = "escalated" if payload.action == "escalate" else "normal"
+        if previous == new:
+            return claim
+        claim.review_status = new
+        action = "claim.escalate" if payload.action == "escalate" else "claim.escalation_resolve"
+    event_row = audit.record_event(db, action=action, college_id=admin.college_id, target_id=claim.id, actor=admin, details={
+        "previous_status": previous, "new_status": new, "reason": payload.reason, "item_id": item.id,
+        "actor_role": "admin", "note_recorded": payload.note is not None})
+    if payload.note is not None:
+        db.add(ClaimModerationNote(college_id=admin.college_id, claim_id=claim.id, audit_event_id=event_row.id,
+                                   note=payload.note))
+    db.commit()
+    db.refresh(claim)
+    return claim
+
+
+@app.get("/api/admin/claims/{claim_id}/history", response_model=list[ClaimHistoryEntryOut])
+def admin_claim_history(claim_id: int, limit: int = Query(50, ge=1), before_id: int | None = Query(None, ge=1),
+                        db: Session = Depends(get_db), admin: User = Depends(college_admin)):
+    """Newest first (event id descending); page with before_id."""
+    claim = get_claim_for_user(db, claim_id, admin)  # 404 outside the admin's college
+    query = select(AdminAuditEvent).where(AdminAuditEvent.college_id == admin.college_id,
+                                          AdminAuditEvent.target_type == "claim", AdminAuditEvent.target_id == claim.id)
+    if before_id is not None:
+        query = query.where(AdminAuditEvent.id < before_id)
+    events = db.scalars(query.order_by(AdminAuditEvent.id.desc()).limit(min(limit, CLAIM_HISTORY_MAX_PAGE))).all()
+    notes = dict(db.execute(select(ClaimModerationNote.audit_event_id, ClaimModerationNote.note).where(
+        ClaimModerationNote.college_id == admin.college_id, ClaimModerationNote.claim_id == claim.id,
+        ClaimModerationNote.audit_event_id.in_([e.id for e in events]))).all()) if events else {}
+    return [{"id": e.id, "action": e.action, "actor_type": e.actor_type, "actor_id": e.actor_id, "details": e.details or {},
+             "note": notes.get(e.id), "created_at": e.created_at} for e in events]
+
+
+@app.get("/api/admin/users/{user_id}/trust-summary", response_model=TrustSummaryOut)
+def admin_trust_summary(user_id: int, db: Session = Depends(get_db), admin: User = Depends(college_admin)):
+    """Concrete, explainable activity counts for one member of the admin's college. Not a score or prediction.
+
+    Every count comes from this college's claims, listings and listing reports. Nothing is inferred about the
+    person. match_feedback is deliberately unused: it has no college_id and no rows are written to it.
+    """
+    target = get_user_for_admin(db, user_id, admin)  # 404 outside the admin's college
+    college = admin.college_id
+
+    def count(model, *conditions):
+        return db.scalar(select(func.count(model.id)).where(model.college_id == college, *conditions)) or 0
+
+    own_claim = Claim.claimant_id == target.id
+    own_listings = select(Item.id).where(Item.college_id == college, Item.owner_id == target.id)
+    signals = {
+        "claims_submitted": count(Claim, own_claim),
+        "claims_pending": count(Claim, own_claim, Claim.status == ClaimStatus.pending),
+        "claims_approved": count(Claim, own_claim, Claim.status == ClaimStatus.approved),
+        "claims_rejected": count(Claim, own_claim, Claim.status == ClaimStatus.rejected),
+        "claims_failed_verification": count(Claim, own_claim, Claim.verification_passed.is_(False)),
+        "claims_escalated": count(Claim, own_claim, Claim.review_status == "escalated"),
+        "listings_posted": count(Item, Item.owner_id == target.id),
+        "listings_hidden": count(Item, Item.owner_id == target.id, Item.moderation_status == ModerationStatus.hidden.value),
+        "reports_against_listings": count(ListingReport, ListingReport.item_id.in_(own_listings)),
+        "open_reports_against_listings": count(ListingReport, ListingReport.item_id.in_(own_listings),
+                                               ListingReport.status == "open"),
+        "reports_submitted": count(ListingReport, ListingReport.reporter_id == target.id),
+        "reports_submitted_dismissed": count(ListingReport, ListingReport.reporter_id == target.id,
+                                             ListingReport.status == "dismissed"),
+    }
+    return {"user_id": target.id, "account_status": target.status, "email_verified": target.email_verified,
+            "is_admin": target.is_admin, "signals": signals}
 
 
 @app.get("/api/notifications", response_model=list[NotificationOut])

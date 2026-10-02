@@ -165,6 +165,7 @@ class Claim(Base):
         ForeignKeyConstraint(["item_id", "college_id"], ["items.id", "items.college_id"], name="fk_claims_item_same_college"),
         ForeignKeyConstraint(["claimant_id", "college_id"], ["users.id", "users.college_id"], name="fk_claims_claimant_same_college"),
         ForeignKeyConstraint(["reviewed_by_id", "college_id"], ["users.id", "users.college_id"], name="fk_claims_reviewer_same_college"),
+        CheckConstraint("review_status IN ('normal', 'escalated')", name="ck_claims_review_status"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     college_id: Mapped[int] = mapped_column(ForeignKey("colleges.id", name="fk_claims_college_id"), index=True)
@@ -175,6 +176,8 @@ class Claim(Base):
     verification_passed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     reviewed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Admin flag for extra manual review, separate from the pending/approved/rejected lifecycle. Admin-only.
+    review_status: Mapped[str] = mapped_column(String(16), default="normal", server_default="normal")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     item = relationship("Item", foreign_keys=[item_id])
     claimant = relationship("User", foreign_keys=[claimant_id])
@@ -330,7 +333,8 @@ class ListingReport(Base):
 
 AUDIT_ACTIONS = ("claim.approve", "claim.reject", "claim.auto_reject", "admin.grant", "admin.revoke", "admin.auto_grant",
                  "user.suspend", "user.reactivate",
-                 "listing.report", "listing.hide", "listing.restore", "listing.report_resolve", "listing.report_dismiss")
+                 "listing.report", "listing.hide", "listing.restore", "listing.report_resolve", "listing.report_dismiss",
+                 "claim.reopen", "claim.escalate", "claim.escalation_resolve")
 AUDIT_TARGET_TYPES = ("claim", "user", "item", "listing_report")
 # user = a signed-in member (actor_id set); cli = the server-shell operator CLI; system = an automatic rule
 # (e.g. ADMIN_EMAIL after verification). cli/system rows have no actor_id: no placeholder account exists.
@@ -373,7 +377,7 @@ class AdminAuditEvent(Base):
 
 
 AUDIT_APPEND_ONLY_MESSAGE = "admin_audit_events is append-only"
-# Migrations 20261005_0010 to 20261007_0012 hold frozen copies, so create_all (tests) and Alembic build the same guards.
+# Migrations 20261005_0010 to 20261008_0013 hold frozen copies, so create_all (tests) and Alembic build the same guards.
 AUDIT_TRIGGER_DDL = {
     "sqlite": [
         f"CREATE TRIGGER admin_audit_events_no_update BEFORE UPDATE ON admin_audit_events "
@@ -396,17 +400,71 @@ for _dialect, _statements in AUDIT_TRIGGER_DDL.items():
 event.listen(AdminAuditEvent.__table__, "after_drop", DDL(AUDIT_POSTGRES_DROP_FUNCTION).execute_if(dialect="postgresql"))
 
 
+
+CLAIM_REVIEW_STATUSES = ("normal", "escalated")
+NOTES_APPEND_ONLY_MESSAGE = "claim_moderation_notes is append-only"
+
+
+class ClaimModerationNote(Base):
+    """An admin's plain-text note attached to one claim-moderation audit event. Append-only.
+
+    Notes live here, never in admin_audit_events.details (which holds only allow-listed values).
+    Claim history = the claim's audit events, newest first, each with its note if one was written.
+    """
+    __tablename__ = "claim_moderation_notes"
+    __table_args__ = (
+        ForeignKeyConstraint(["claim_id", "college_id"], ["claims.id", "claims.college_id"],
+                             name="fk_claim_moderation_notes_claim_same_college"),
+        UniqueConstraint("audit_event_id", name="uq_claim_moderation_notes_audit_event_id"),
+        Index("ix_claim_moderation_notes_claim_id", "claim_id"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    college_id: Mapped[int] = mapped_column(ForeignKey("colleges.id", name="fk_claim_moderation_notes_college_id"))
+    claim_id: Mapped[int] = mapped_column(Integer)
+    audit_event_id: Mapped[int] = mapped_column(ForeignKey("admin_audit_events.id", name="fk_claim_moderation_notes_audit_event_id"))
+    note: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+# Migration 20261008_0013 holds a frozen copy.
+NOTES_TRIGGER_DDL = {
+    "sqlite": [
+        f"CREATE TRIGGER claim_moderation_notes_no_update BEFORE UPDATE ON claim_moderation_notes "
+        f"BEGIN SELECT RAISE(ABORT, '{NOTES_APPEND_ONLY_MESSAGE}'); END",
+        f"CREATE TRIGGER claim_moderation_notes_no_delete BEFORE DELETE ON claim_moderation_notes "
+        f"BEGIN SELECT RAISE(ABORT, '{NOTES_APPEND_ONLY_MESSAGE}'); END",
+    ],
+    "postgresql": [
+        "CREATE OR REPLACE FUNCTION claim_moderation_notes_append_only() RETURNS trigger LANGUAGE plpgsql AS "
+        f"$$ BEGIN RAISE EXCEPTION '{NOTES_APPEND_ONLY_MESSAGE}'; END $$",
+        "CREATE TRIGGER claim_moderation_notes_no_update_delete BEFORE UPDATE OR DELETE ON claim_moderation_notes "
+        "FOR EACH ROW EXECUTE FUNCTION claim_moderation_notes_append_only()",
+    ],
+}
+NOTES_POSTGRES_DROP_FUNCTION = "DROP FUNCTION IF EXISTS claim_moderation_notes_append_only()"
+
+for _dialect, _statements in NOTES_TRIGGER_DDL.items():
+    for _statement in _statements:
+        event.listen(ClaimModerationNote.__table__, "after_create", DDL(_statement).execute_if(dialect=_dialect))
+event.listen(ClaimModerationNote.__table__, "after_drop", DDL(NOTES_POSTGRES_DROP_FUNCTION).execute_if(dialect="postgresql"))
+APPEND_ONLY_MODELS = (AdminAuditEvent, ClaimModerationNote)
+
+
 class AuditLogIsAppendOnly(RuntimeError):
     pass
 
 
 @event.listens_for(AdminAuditEvent, "before_update")
 @event.listens_for(AdminAuditEvent, "before_delete")
-def _refuse_audit_change(_mapper, _connection, _target):
-    raise AuditLogIsAppendOnly(AUDIT_APPEND_ONLY_MESSAGE)
+@event.listens_for(ClaimModerationNote, "before_update")
+@event.listens_for(ClaimModerationNote, "before_delete")
+def _refuse_audit_change(_mapper, _connection, target):
+    raise AuditLogIsAppendOnly(f"{target.__tablename__} is append-only")
 
 
 @event.listens_for(OrmSession, "do_orm_execute")
 def _refuse_bulk_audit_change(state):
-    if (state.is_update or state.is_delete) and any(mapper.class_ is AdminAuditEvent for mapper in state.all_mappers):
-        raise AuditLogIsAppendOnly(AUDIT_APPEND_ONLY_MESSAGE)
+    if state.is_update or state.is_delete:
+        for mapper in state.all_mappers:
+            if mapper.class_ in APPEND_ONLY_MODELS:
+                raise AuditLogIsAppendOnly(f"{mapper.class_.__tablename__} is append-only")

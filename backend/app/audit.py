@@ -16,9 +16,16 @@ from sqlalchemy.orm import Session
 
 from app.models import AUDIT_ACTIONS, AUDIT_ACTOR_TYPES, REPORT_REASONS, AdminAuditEvent, User
 
+# Allow-listed reasons an admin gives for each claim-moderation action (validated again in app.schemas).
+CLAIM_REOPEN_REASONS = ("new_evidence", "incorrect_rejection", "owner_request", "moderation_review", "other")
+CLAIM_ESCALATE_REASONS = ("conflicting_evidence", "duplicate_claim", "suspicious_activity", "ownership_dispute",
+                          "manual_review", "other")
+CLAIM_RESOLVE_REASONS = ("verified_legitimate", "evidence_reviewed", "duplicate_handled", "no_action_needed", "other")
+
 AuditAction = Literal["claim.approve", "claim.reject", "claim.auto_reject", "admin.grant", "admin.revoke", "admin.auto_grant",
                       "user.suspend", "user.reactivate",
-                      "listing.report", "listing.hide", "listing.restore", "listing.report_resolve", "listing.report_dismiss"]
+                      "listing.report", "listing.hide", "listing.restore", "listing.report_resolve", "listing.report_dismiss",
+                      "claim.reopen", "claim.escalate", "claim.escalation_resolve"]
 AuditTargetType = Literal["claim", "user", "item", "listing_report"]
 ActorType = Literal["user", "cli", "system"]
 
@@ -28,6 +35,7 @@ TARGET_TYPE_FOR = {
     "user.suspend": "user", "user.reactivate": "user",
     "listing.report": "listing_report", "listing.report_resolve": "listing_report", "listing.report_dismiss": "listing_report",
     "listing.hide": "item", "listing.restore": "item",
+    "claim.reopen": "claim", "claim.escalate": "claim", "claim.escalation_resolve": "claim",
 }
 assert set(TARGET_TYPE_FOR) == set(AUDIT_ACTIONS)
 
@@ -35,11 +43,13 @@ CLAIM_STATUSES = {"pending", "approved", "rejected"}
 ACCOUNT_STATUSES = {"active", "suspended"}
 LISTING_STATUSES = {"active", "hidden"}
 REPORT_STATUSES = {"open", "resolved", "dismissed"}
-ALL_STATUSES = CLAIM_STATUSES | ACCOUNT_STATUSES | LISTING_STATUSES | REPORT_STATUSES
+CLAIM_REVIEW_STATUSES = {"normal", "escalated"}
+ALL_STATUSES = CLAIM_STATUSES | ACCOUNT_STATUSES | LISTING_STATUSES | REPORT_STATUSES | CLAIM_REVIEW_STATUSES
 DETAIL_RULES: dict[str, object] = {
     "previous_status": ALL_STATUSES,
     "new_status": ALL_STATUSES,
-    "reason": set(REPORT_REASONS),
+    "reason": set(REPORT_REASONS) | set(CLAIM_REOPEN_REASONS) | set(CLAIM_ESCALATE_REASONS) | set(CLAIM_RESOLVE_REASONS),
+    "note_recorded": bool,  # whether a note was saved (claim_moderation_notes); the note itself never goes here
     "report_id": int,
     "actor_role": {"admin"},
     "review": {"explicit", "automatic"},

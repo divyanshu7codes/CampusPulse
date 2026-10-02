@@ -85,7 +85,7 @@ def test_postgres_0006_backfill_constraints_and_data_preservation(pg_url):
     command.upgrade(config, "head")
     engine = create_engine(pg_url)
     with engine.begin() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261007_0012"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261008_0013"
         assert connection.execute(text("SELECT slug, membership_policy FROM colleges")).all() == [("default", "closed")]
         for table in ("users", "items", "claims"):
             assert connection.execute(text(f"SELECT COUNT(*) FROM {table} WHERE college_id IS NULL")).scalar_one() == 0
@@ -728,7 +728,7 @@ def test_postgres_0011_user_status_suspension_and_constraint_swap(pg_url):
     engine = create_engine(pg_url)
     with engine.connect() as connection:
         # PostgreSQL runs the whole downgrade in one transaction: the refusal leaves everything at head.
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261007_0012"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261008_0013"
         assert connection.execute(text("SELECT COUNT(*) FROM users WHERE status IS NOT NULL")).scalar_one() >= 2
     engine.dispose()
 
@@ -864,7 +864,7 @@ def test_postgres_0012_listing_moderation_matching_and_downgrade_guard(pg_url):
         command.downgrade(config, "20261006_0011")
     engine = create_engine(pg_url)
     with engine.connect() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261007_0012"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261008_0013"
         assert connection.execute(text("SELECT COUNT(*) FROM listing_reports")).scalar_one() == 1
     engine.dispose()
 
@@ -883,4 +883,113 @@ def test_postgres_0012_downgrade_and_reapply_without_moderation_history(pg_url):
     engine = create_engine(pg_url)
     with engine.connect() as connection:
         assert "listing_reports" in inspect(connection).get_table_names()
+    engine.dispose()
+
+
+def test_postgres_0013_claim_moderation_notes_and_downgrade_guard(pg_url):
+    config = _alembic(pg_url)
+    command.upgrade(config, "20261007_0012")
+    engine = create_engine(pg_url)
+    with engine.begin() as connection:
+        college_id = connection.execute(text(
+            "INSERT INTO colleges (slug,name,membership_policy,allowed_email_domains,center_latitude,center_longitude,"
+            "is_active,created_at) VALUES ('alpha','Alpha','email_domain',CAST(:domains AS json),28.6,77.2,true,now()) RETURNING id"),
+            {"domains": '["alpha.example"]'}).scalar_one()
+        connection.execute(text("INSERT INTO admin_audit_events (college_id,actor_type,actor_id,action,target_type,target_id,created_at) "
+                                "VALUES (:college,'cli',NULL,'admin.grant','user',1,now())"), {"college": college_id})
+    engine.dispose()
+    command.upgrade(config, "head")
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy.exc import DBAPIError
+    from app.db import get_db
+    from app.main import app
+    from app.models import ClaimModerationNote, User
+
+    engine = create_engine(pg_url)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT COUNT(*) FROM admin_audit_events")).scalar_one() == 1
+        assert connection.execute(text("SELECT COUNT(*) FROM pg_trigger WHERE tgname IN "
+                                       "('admin_audit_events_no_update_delete', 'claim_moderation_notes_no_update_delete')")).scalar_one() == 2
+
+    def override():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    previous = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override
+    client = TestClient(app)
+    try:
+        def member(email, admin=False):
+            response = client.post("/api/auth/register", json={"name": "Member", "email": email, "password": "safe-password-123",
+                                                               "college_id": college_id})
+            assert response.status_code == 201, response.text
+            new_id = response.json()["user"]["id"]
+            _mark_verified(Session, new_id)
+            if admin:
+                with Session() as db:
+                    db.get(User, new_id).is_admin = True
+                    db.commit()
+            return {"Authorization": f"Bearer {response.json()['access_token']}"}, new_id
+
+        admin, _ = member("admin@alpha.example", admin=True)
+        owner, _ = member("owner@alpha.example")
+        claimant, claimant_id = member("claimant@alpha.example")
+        item = client.post("/api/items", headers=owner, json={
+            "status": "found", "title": "Silver laptop", "description": "", "category": "Electronics", "location_name": "Library",
+            "latitude": 28.6, "longitude": 77.2, "occurred_at": datetime.now(timezone.utc).isoformat()}).json()["id"]
+        claim = client.post(f"/api/items/{item}/claims", headers=claimant, json={"message": "This laptop is mine"}).json()["id"]
+        assert client.patch(f"/api/claims/{claim}", headers=owner, json={"status": "rejected"}).status_code == 200
+        reopened = client.patch(f"/api/admin/claims/{claim}", headers=admin,
+                                json={"action": "reopen", "reason": "incorrect_rejection", "note": "Wrong call"})
+        assert reopened.status_code == 200 and reopened.json()["status"] == "pending"  # item and claim row locks
+        assert client.patch(f"/api/admin/claims/{claim}", headers=admin,
+                            json={"action": "escalate", "reason": "manual_review"}).json()["review_status"] == "escalated"
+        history = client.get(f"/api/admin/claims/{claim}/history", headers=admin).json()
+        assert [(h["action"], h["note"]) for h in history] == [
+            ("claim.escalate", None), ("claim.reopen", "Wrong call"), ("claim.reject", None)]
+        summary = client.get(f"/api/admin/users/{claimant_id}/trust-summary", headers=admin).json()
+        assert (summary["signals"]["claims_submitted"], summary["signals"]["claims_escalated"]) == (1, 1)
+        with engine.connect() as connection:
+            for statement in ("UPDATE claim_moderation_notes SET note = 'x'", "DELETE FROM claim_moderation_notes"):
+                with pytest.raises(DBAPIError, match="append-only"):
+                    with connection.begin():
+                        connection.execute(text(statement))
+        with Session() as db:
+            assert [n.note for n in db.query(ClaimModerationNote).all()] == ["Wrong call"]
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous
+        engine.dispose()
+
+    with pytest.raises(RuntimeError, match="escalated claim"):
+        command.downgrade(config, "20261007_0012")
+    engine = create_engine(pg_url)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261008_0013"
+        assert connection.execute(text("SELECT COUNT(*) FROM claim_moderation_notes")).scalar_one() == 1
+    engine.dispose()
+
+
+def test_postgres_0013_downgrade_and_reapply_without_claim_moderation(pg_url):
+    config = _alembic(pg_url)
+    command.upgrade(config, "head")
+    command.downgrade(config, "20261007_0012")
+    engine = create_engine(pg_url)
+    with engine.begin() as connection:
+        assert "claim_moderation_notes" not in inspect(connection).get_table_names()
+        assert "review_status" not in {c["name"] for c in inspect(connection).get_columns("claims")}
+        assert connection.execute(text("SELECT COUNT(*) FROM pg_proc WHERE proname = 'claim_moderation_notes_append_only'")).scalar_one() == 0
+        assert connection.execute(text("SELECT COUNT(*) FROM pg_trigger WHERE tgname = 'admin_audit_events_no_update_delete'")).scalar_one() == 1
+    engine.dispose()
+    command.upgrade(config, "head")
+    engine = create_engine(pg_url)
+    with engine.connect() as connection:
+        assert "claim_moderation_notes" in inspect(connection).get_table_names()
     engine.dispose()
