@@ -18,6 +18,11 @@ export type Dashboard = {
   open_lost: number
   open_found: number
   pending_claims: number
+  open_listing_reports: number
+  escalated_claims: number
+  active_users: number
+  suspended_users: number
+  hidden_listings: number
   recent_reports: Item[]
 }
 

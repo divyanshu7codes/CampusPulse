@@ -36,7 +36,8 @@ PASSWORD = "safe-password-123"
 BETA_CODE = "BETA-JOIN-42"
 ANSWER = "Red Batman sticker"
 CLAIM_FIELDS = {"id", "item_id", "claimant_id", "status", "review_status", "verification_passed", "reviewed_by_id",
-                "reviewed_at", "created_at"}
+                "reviewed_at", "created_at", "item"}
+ITEM_SUMMARY_FIELDS = {"id", "owner_id", "status", "moderation_status", "title", "category", "created_at"}
 HISTORY_FIELDS = {"id", "action", "actor_type", "actor_id", "details", "note", "created_at"}
 SIGNALS = {"claims_submitted", "claims_pending", "claims_approved", "claims_rejected", "claims_failed_verification",
            "claims_escalated", "listings_posted", "listings_hidden", "reports_against_listings",
@@ -499,3 +500,45 @@ def test_trust_summary_is_college_scoped_and_shows_suspension(world):
     assert client.get("/api/items", headers=auth(world["a_claimant"])).status_code == 403  # suspension still applies
     empty = client.get(f"/api/admin/users/{world['a_claimant2_user']['id']}/trust-summary", headers=auth(world["a_admin"])).json()
     assert set(empty["signals"].values()) == {0}
+
+
+# --- admin claim list and dashboard counts (used by the admin UI) ------------------------------
+
+def test_admin_claim_list_is_paged_filtered_and_college_scoped(world):
+    claims = [submit_claim(world["a_item"]["id"], token) for token in (world["a_claimant"], world["a_claimant2"])]
+    review(claims[0]["id"], world["a_owner"], "rejected")
+    moderate(claims[1]["id"], world["a_admin"], "escalate", "manual_review")
+    submit_claim(world["b_item"]["id"], world["b_claimant"])
+
+    rows = client.get("/api/admin/claims", headers=auth(world["a_admin"])).json()
+    assert [r["id"] for r in rows] == [claims[1]["id"], claims[0]["id"]]
+    assert all(set(r) == CLAIM_FIELDS and set(r["item"]) == ITEM_SUMMARY_FIELDS for r in rows)
+    assert rows[0]["item"]["title"] == "Silver laptop"
+    filtered = lambda **p: [r["id"] for r in client.get("/api/admin/claims", headers=auth(world["a_admin"]), params=p).json()]
+    assert filtered(status="rejected") == [claims[0]["id"]]
+    assert filtered(review_status="escalated") == [claims[1]["id"]]
+    assert filtered(status="pending", review_status="normal") == []
+    assert filtered(limit=1) == [claims[1]["id"]] and filtered(limit=1, before_id=claims[1]["id"]) == [claims[0]["id"]]
+    assert filtered(college_id=2) == [claims[1]["id"], claims[0]["id"]]  # no client-chosen scope
+    assert len(client.get("/api/admin/claims", headers=auth(world["b_admin"])).json()) == 1
+    for bad in ({"status": "escalated"}, {"review_status": "urgent"}, {"limit": 0}, {"before_id": 0}):
+        assert client.get("/api/admin/claims", headers=auth(world["a_admin"]), params=bad).status_code == 422
+    for who in (world["a_claimant"], world["a_owner"]):
+        assert client.get("/api/admin/claims", headers=auth(who)).status_code == 403
+    body = client.get("/api/admin/claims", headers=auth(world["a_admin"])).text.lower()
+    assert "message" not in body and "@" not in body and "answer" not in body
+
+
+def test_dashboard_moderation_counts_are_real_and_college_scoped(world):
+    claim = submit_claim(world["a_item"]["id"], world["a_claimant"])
+    moderate(claim["id"], world["a_admin"], "escalate", "manual_review")
+    assert client.post(f"/api/items/{world['a_item']['id']}/reports", headers=auth(world["a_claimant2"]),
+                       json={"reason": "spam"}).status_code == 201
+    client.patch(f"/api/admin/moderation/items/{world['a_item']['id']}", headers=auth(world["a_admin"]), json={"status": "hidden"})
+    set_user(world["a_claimant2_user"]["id"], status="suspended")
+    a_dash = client.get("/api/dashboard", headers=auth(world["a_admin"])).json()
+    b_dash = client.get("/api/dashboard", headers=auth(world["b_admin"])).json()
+    assert (a_dash["pending_claims"], a_dash["open_listing_reports"], a_dash["escalated_claims"], a_dash["active_users"],
+            a_dash["suspended_users"], a_dash["hidden_listings"]) == (1, 1, 1, 3, 1, 1)
+    assert (b_dash["open_listing_reports"], b_dash["escalated_claims"], b_dash["active_users"], b_dash["suspended_users"],
+            b_dash["hidden_listings"]) == (0, 0, 3, 0, 0)

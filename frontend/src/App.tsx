@@ -1,11 +1,10 @@
-import { ReactElement, useEffect, useRef } from 'react'
+import { Component, lazy, ReactElement, ReactNode, Suspense, useEffect, useRef } from 'react'
 import { BottomNav } from './components/layout/BottomNav'
 import { Footer } from './components/layout/Footer'
 import { Navbar } from './components/layout/Navbar'
 import { OfflineBanner } from './components/layout/OfflineBanner'
-import { ToastRegion } from './components/ui/Feedback'
+import { Alert, LoadingBlock, ToastRegion } from './components/ui/Feedback'
 import { matchPath, navigate, useLocation } from './lib/router'
-import Admin from './pages/Admin'
 import Auth from './pages/Auth'
 import Browse from './pages/Browse'
 import ItemDetail from './pages/ItemDetail'
@@ -15,7 +14,32 @@ import NotFound from './pages/NotFound'
 import Notifications from './pages/Notifications'
 import Report from './pages/Report'
 import VerifyEmail from './pages/VerifyEmail'
+import { adminTitle } from './pages/admin/titles'
 import { AppStateProvider, useApp } from './state/AppState'
+
+// The admin area (pages + admin.css) is its own chunk: ordinary members never download it.
+const AdminArea = lazy(() => import('./pages/admin/AdminArea'))
+
+/** If the admin chunk can't be downloaded (offline, or replaced by a new deploy), say so instead of a blank page. */
+class AdminBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError() { return { failed: true } }
+  render() {
+    return this.state.failed
+      ? <div className="container page page-narrow"><Alert tone="danger" title="The admin area couldn’t load">Check your connection and reload the page.</Alert></div>
+      : this.props.children
+  }
+}
+
+function AdminRoute({ path }: { path: string }) {
+  return (
+    <AdminBoundary>
+      <Suspense fallback={<div className="container page"><LoadingBlock label="Loading admin" /></div>}>
+        <AdminArea path={path} />
+      </Suspense>
+    </AdminBoundary>
+  )
+}
 
 function resolveRoute(pathname: string): { title: string; element: ReactElement } {
   const path = pathname.replace(/\/+$/, '') || '/'
@@ -28,7 +52,7 @@ function resolveRoute(pathname: string): { title: string; element: ReactElement 
   if (path === '/report') return { title: 'Report a lost item', element: <Report kind="lost" /> }
   if (path === '/my') return { title: 'My activity', element: <MyActivity /> }
   if (path === '/notifications') return { title: 'Notifications', element: <Notifications /> }
-  if (path === '/admin') return { title: 'Admin dashboard', element: <Admin /> }
+  if (path === '/admin' || path.startsWith('/admin/')) return { title: adminTitle(path), element: <AdminRoute path={path} /> }
   if (path === '/login') return { title: 'Sign in', element: <Auth mode="login" /> }
   if (path === '/register') return { title: 'Create an account', element: <Auth mode="register" /> }
   if (path === '/verify-email') return { title: 'Verify your college email', element: <VerifyEmail /> }

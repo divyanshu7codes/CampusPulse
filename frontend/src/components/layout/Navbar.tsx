@@ -38,7 +38,7 @@ export function Navbar() {
   const links: NavLink[] = [
     { to: '/browse', label: 'Browse', match: p => p === '/browse' || p.startsWith('/items/') },
     ...(verified ? [{ to: '/my', label: 'My activity', match: (p: string) => p === '/my' }] : []),
-    ...(verified && user?.is_admin ? [{ to: '/admin', label: 'Admin', match: (p: string) => p === '/admin' }] : []),
+    ...(verified && user?.is_admin ? [{ to: '/admin', label: 'Admin', match: (p: string) => p === '/admin' || p.startsWith('/admin/') }] : []),
   ]
   const activityLabel = unreadCount ? `Notifications, ${unreadCount} unread` : 'Notifications'
   const handleSignOut = () => { signOut(); navigate('/') }

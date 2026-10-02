@@ -218,6 +218,12 @@ class DashboardOut(BaseModel):
     open_lost: int
     open_found: int
     pending_claims: int
+    # Moderation counts for the admin control centre (all scoped to the admin's college).
+    open_listing_reports: int
+    escalated_claims: int
+    active_users: int
+    suspended_users: int
+    hidden_listings: int
     recent_reports: list[ItemOut]
 
 
@@ -375,6 +381,7 @@ class AdminClaimOut(BaseModel):
     reviewed_by_id: int | None
     reviewed_at: datetime | None
     created_at: datetime
+    item: ModeratedItemOut
 
 
 class ClaimHistoryEntryOut(BaseModel):

@@ -1,0 +1,112 @@
+/* ===== Admin area ======================================================
+ * Loaded only with the admin chunk (pages/admin/AdminArea.tsx). Cards instead of wide tables, so every list
+ * works from 320px up without horizontal scrolling; long text wraps.
+ */
+
+.admin-page .page-header { margin-bottom: var(--s-6); }
+.admin-block { margin-top: var(--s-6); }
+
+/* Section navigation */
+.admin-nav { display: flex; flex-wrap: wrap; gap: var(--s-2); margin-bottom: var(--s-8); padding-bottom: var(--s-4); border-bottom: 1px solid var(--line); }
+.admin-nav a {
+  display: inline-flex; align-items: center; min-height: 36px; padding: 0 var(--s-3); border-radius: var(--r-pill);
+  font-size: var(--text-sm); font-weight: 600; color: var(--ink-600); text-decoration: none; background: var(--sage-50); border: 1px solid var(--line);
+}
+.admin-nav a:hover { color: var(--ink-900); background: var(--sage-100); }
+.admin-nav a[aria-current="page"] { background: var(--forest-700); border-color: var(--forest-700); color: #fff; }
+
+/* Dashboard section cards */
+.admin-sections { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: var(--s-4); margin-bottom: var(--s-10); }
+.admin-section-card { position: relative; display: grid; gap: var(--s-3); align-content: start; padding: var(--s-5); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow-1); }
+.admin-section-card:hover { border-color: var(--line-strong); }
+.admin-section-card h2 { display: flex; align-items: center; gap: var(--s-2); font-size: var(--text-lg); }
+.admin-section-card h2 svg { color: var(--forest-500); flex: none; }
+.admin-section-card h2 a { color: var(--ink-900); text-decoration: none; }
+.admin-section-card p { color: var(--text-muted); font-size: var(--text-sm); }
+.admin-section-card dl { display: grid; gap: var(--s-2); }
+.admin-section-card dl > div { display: flex; justify-content: space-between; align-items: baseline; gap: var(--s-3); padding: var(--s-2) var(--s-3); border-radius: var(--r-md); background: var(--sage-50); }
+.admin-section-card dt { font-size: var(--text-sm); color: var(--ink-600); }
+.admin-section-card dd { font-family: var(--font-display); font-size: var(--text-xl); font-weight: 800; color: var(--ink-900); }
+.admin-stat-attention { background: var(--lost-50) !important; box-shadow: inset 3px 0 0 var(--lost-500); }
+
+/* Lists of cards */
+.admin-list { list-style: none; display: grid; gap: var(--s-3); padding: 0; }
+.admin-card { position: relative; display: grid; gap: var(--s-3); padding: var(--s-4) var(--s-5); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow-1); min-width: 0; }
+.admin-card-link:hover { border-color: var(--line-strong); background: var(--surface-2); }
+.admin-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s-2) var(--s-3); flex-wrap: wrap; }
+.admin-card-title { font-size: var(--text-md); font-weight: 700; line-height: var(--leading-snug); overflow-wrap: anywhere; min-width: 0; flex: 1 1 220px; }
+.admin-card-title a { color: var(--ink-900); text-decoration: none; }
+.admin-card-title a:hover { text-decoration: underline; }
+.admin-card-chevron { flex: none; color: var(--ink-400); }
+.admin-badges { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+.admin-meta { display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-4); font-size: var(--text-sm); color: var(--text-muted); }
+.admin-meta a, .admin-dl a, .admin-details a { position: relative; z-index: 2; }
+.admin-above-stretch { position: relative; z-index: 2; }
+.admin-muted { color: var(--text-muted); font-size: var(--text-sm); }
+.admin-wrap { overflow-wrap: anywhere; }
+.admin-quote { margin: 0; padding: var(--s-3) var(--s-4); border-left: 3px solid var(--sage-300); background: var(--sage-50); border-radius: 0 var(--r-md) var(--r-md) 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink-700); }
+.admin-load-more { display: flex; justify-content: center; margin-top: var(--s-6); }
+
+/* Status pills: always text, never colour alone */
+.admin-pill { font-weight: 600; }
+.admin-pill-ok { background: var(--found-100); color: var(--found-700); }
+.admin-pill-warn { background: var(--warning-100); color: var(--warning-700); }
+.admin-pill-alert { background: var(--danger-100); color: var(--danger-700); }
+.admin-pill-muted { background: var(--sage-100); color: var(--ink-700); }
+
+/* Detail pages */
+.admin-two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-5); align-items: start; }
+@media (max-width: 860px) { .admin-two-col { grid-template-columns: 1fr; } }
+.admin-section-title { display: flex; align-items: center; gap: var(--s-2); font-size: var(--text-lg); }
+.admin-section-title svg { color: var(--forest-500); }
+.admin-subtitle { font-size: var(--text-sm); font-weight: 700; color: var(--ink-600); }
+.admin-dl { display: grid; gap: 0; }
+.admin-dl > div { display: grid; grid-template-columns: minmax(120px, 38%) minmax(0, 1fr); gap: var(--s-3); padding: var(--s-2) 0; border-bottom: 1px solid var(--line); }
+.admin-dl > div:last-child { border-bottom: 0; }
+.admin-dl dt { font-size: var(--text-sm); color: var(--ink-600); font-weight: 600; }
+.admin-dl dd { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 420px) { .admin-dl > div { grid-template-columns: 1fr; gap: 2px; } }
+.admin-actions { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+.admin-notice { display: flex; align-items: flex-start; gap: var(--s-2); font-size: var(--text-sm); color: var(--warning-700); }
+.admin-notice svg { flex: none; margin-top: 3px; }
+.admin-footnote { display: flex; align-items: flex-start; gap: var(--s-2); font-size: var(--text-xs); color: var(--text-muted); }
+.admin-footnote svg { flex: none; margin-top: 2px; }
+.admin-inline-link { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+
+/* Activity signals: neutral counts, deliberately no colours, ratings or scores */
+.signal-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr)); gap: var(--s-2); }
+.signal-grid > div { display: grid; gap: 2px; align-content: start; padding: var(--s-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); }
+.signal-grid dt { font-size: var(--text-xs); color: var(--ink-600); line-height: var(--leading-snug); }
+.signal-grid dd { font-family: var(--font-display); font-size: var(--text-xl); font-weight: 800; color: var(--ink-900); }
+
+/* Filters */
+.admin-filter { margin-bottom: var(--s-5); }
+.admin-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 260px)); gap: var(--s-3); margin-bottom: var(--s-5); }
+
+/* Audit details and claim history */
+.admin-details { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+.admin-details > div { display: inline-flex; gap: 6px; padding: 4px 10px; border-radius: var(--r-pill); background: var(--sage-50); border: 1px solid var(--line); font-size: var(--text-sm); max-width: 100%; }
+.admin-details dt { color: var(--ink-600); }
+.admin-details dt::after { content: ':'; }
+.admin-details dd { font-weight: 600; color: var(--ink-900); overflow-wrap: anywhere; min-width: 0; }
+.admin-timeline { list-style: none; display: grid; gap: var(--s-4); padding: 0; }
+.admin-timeline li { display: grid; gap: var(--s-2); padding-left: var(--s-4); border-left: 2px solid var(--sage-300); }
+.admin-timeline-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--s-1) var(--s-3); }
+.admin-timeline-head time { font-size: var(--text-sm); color: var(--text-muted); }
+
+/* Phones */
+@media (max-width: 560px) {
+  .admin-card { padding: var(--s-4); }
+  .admin-actions .btn { flex: 1 1 140px; }
+  .admin-nav { margin-bottom: var(--s-6); }
+}
+
+/* Touch devices: 44px targets. Text links become real 44px boxes (not padding tricks), so links on neighbouring
+   wrapped lines never share a hit area. */
+@media (pointer: coarse) {
+  .admin-nav a { min-height: var(--tap); }
+  .admin-meta a, .admin-dl a, .admin-details a, .admin-inline-link, .admin-card-title a:not(.stretched-link),
+  .admin-timeline a { display: inline-flex; align-items: center; min-height: var(--tap); min-width: var(--tap); vertical-align: middle; }
+  .admin-meta { row-gap: 0; }
+  .admin-details > div { align-items: center; padding-block: 0; }
+}

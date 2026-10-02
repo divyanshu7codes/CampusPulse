@@ -436,6 +436,15 @@ def dashboard(db: Session = Depends(get_db), admin: User = Depends(college_admin
             "open_found": count_items(Item.status == ItemStatus.found),
             "pending_claims": db.scalar(select(func.count(Claim.id)).where(
                 Claim.college_id == admin.college_id, Claim.status == ClaimStatus.pending)) or 0,
+            "open_listing_reports": db.scalar(select(func.count(ListingReport.id)).where(
+                ListingReport.college_id == admin.college_id, ListingReport.status == "open")) or 0,
+            "escalated_claims": db.scalar(select(func.count(Claim.id)).where(
+                Claim.college_id == admin.college_id, Claim.review_status == "escalated")) or 0,
+            "active_users": db.scalar(select(func.count(User.id)).where(
+                User.college_id == admin.college_id, User.status == UserStatus.active.value)) or 0,
+            "suspended_users": db.scalar(select(func.count(User.id)).where(
+                User.college_id == admin.college_id, User.status == UserStatus.suspended.value)) or 0,
+            "hidden_listings": count_items(Item.moderation_status == ModerationStatus.hidden.value),
             "recent_reports": db.scalars(items_in_college(admin).order_by(Item.created_at.desc()).limit(8)).all()}
 
 
@@ -579,6 +588,22 @@ def admin_moderate_item(item_id: int, payload: ListingModerationIn, db: Session 
 # the admin's note if one was written. Notes are stored in claim_moderation_notes, never in audit details. No
 # notifications are sent for these actions (no existing type fits; admin notes must not reach claimants).
 CLAIM_HISTORY_MAX_PAGE = 100
+
+
+@app.get("/api/admin/claims", response_model=list[AdminClaimOut])
+def admin_list_claims(status: Literal["pending", "approved", "rejected"] | None = None,
+                      review_status: Literal["normal", "escalated"] | None = None, limit: int = Query(50, ge=1),
+                      before_id: int | None = Query(None, ge=1), db: Session = Depends(get_db),
+                      admin: User = Depends(college_admin)):
+    """Newest claims first (id descending); page with before_id. Always the admin's own college."""
+    query = claims_in_college(admin).options(selectinload(Claim.item))
+    if status is not None:
+        query = query.where(Claim.status == ClaimStatus(status))
+    if review_status is not None:
+        query = query.where(Claim.review_status == review_status)
+    if before_id is not None:
+        query = query.where(Claim.id < before_id)
+    return db.scalars(query.order_by(Claim.id.desc()).limit(min(limit, CLAIM_HISTORY_MAX_PAGE))).all()
 
 
 @app.get("/api/admin/claims/{claim_id}", response_model=AdminClaimOut)
