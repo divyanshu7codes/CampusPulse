@@ -118,7 +118,7 @@
   .select-compact { flex: 1; }
   .select-compact .input { width: 100%; }
 }
-.result-count { font-size: var(--text-sm); color: var(--text-muted); margin-bottom: var(--s-4); }
+.result-count { font-size: var(--text-sm); color: var(--text-muted); margin-bottom: var(--s-4); min-height: 1.6em; } /* holds its line while the count loads */
 
 .back-link { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: var(--text-sm); text-decoration: none; color: var(--ink-600); margin-bottom: var(--s-6); }
 .back-link:hover { color: var(--ink-900); }

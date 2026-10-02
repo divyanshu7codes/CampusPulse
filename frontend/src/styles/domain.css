@@ -71,7 +71,10 @@
 .map-frame { position: relative; border-radius: var(--r-lg); overflow: hidden; border: 1px solid var(--line); background: var(--sage-100); isolation: isolate; }
 .map-small { height: 260px; }
 .map-picker { height: 300px; cursor: crosshair; }
-.map-picker .leaflet-container { cursor: crosshair; }
+/* leaflet.css now arrives with the lazily loaded map code, after this file: every override of a Leaflet
+   class is scoped under .map-frame so it wins on specificity, not on stylesheet order. */
+.map-frame.map-picker .leaflet-container { cursor: crosshair; }
+.map-loading { display: grid; place-items: center; height: 100%; font-size: var(--text-sm); color: var(--text-muted); }
 .map-caption { margin-top: var(--s-3); font-size: var(--text-sm); color: var(--text-muted); }
 .map-legend { position: absolute; z-index: 500; left: var(--s-3); bottom: var(--s-3); display: flex; gap: var(--s-3); padding: 6px 10px; background: rgba(255,255,255,0.94); border-radius: var(--r-md); font-size: var(--text-xs); font-weight: 600; box-shadow: var(--shadow-1); }
 .map-legend span { display: inline-flex; align-items: center; gap: 6px; }
@@ -82,8 +85,8 @@
 .map-popup .status-badge { justify-self: start; }
 .map-popup b { font-size: var(--text-md); }
 .map-popup span:not(.status-badge) { color: var(--text-muted); }
-.leaflet-container { font-family: var(--font-text); }
-.leaflet-popup-content-wrapper { border-radius: var(--r-lg); }
+.map-frame .leaflet-container { font-family: var(--font-text); }
+.map-frame .leaflet-popup-content-wrapper { border-radius: var(--r-lg); }
 
 .location-picker { display: grid; gap: var(--s-3); }
 .location-picker-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); flex-wrap: wrap; }

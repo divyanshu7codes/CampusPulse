@@ -39,7 +39,7 @@ const UNVERIFIED_ALLOWED = new Set(['/', '/login', '/register', '/verify-email']
 
 function Shell() {
   const { pathname, hash } = useLocation()
-  const { findItem, user } = useApp()
+  const { findItem, user, sessionLoading } = useApp()
   const path = pathname.replace(/\/+$/, '') || '/'
   const gated = Boolean(user && !user.email_verified) && !UNVERIFIED_ALLOWED.has(path)
   const route = gated ? { title: 'Verify your college email', element: <VerifyEmail /> } : resolveRoute(pathname)
@@ -79,7 +79,9 @@ function Shell() {
       <a className="skip-link" href="#main">Skip to content</a>
       <Navbar />
       <main id="main" ref={main} tabIndex={-1}>{route.element}</main>
-      {!isAuth && <Footer />}
+      {/* Not rendered while the stored session is still being resolved: otherwise it shows under the short
+          loading state and then jumps away when the page renders. Added afterwards at its natural position. */}
+      {!isAuth && !sessionLoading && <Footer />}
       {!isAuth && <BottomNav />}
       <ToastRegion />
     </div>

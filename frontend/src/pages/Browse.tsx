@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { LayoutGrid, Map as MapIcon, PackageOpen, PackageSearch, RefreshCw, Search, X } from 'lucide-react'
 import { api, Item } from '../api'
 import { ItemCard, ItemCardSkeleton } from '../components/items/ItemCard'
-import { ItemsMap } from '../components/items/ItemsMap'
+import { ItemsMap } from '../components/items/LazyMaps'
 import { PageHeader } from '../components/layout/PageHeader'
 import { Button, IconButton, LinkButton } from '../components/ui/Button'
 import { Alert, EmptyState } from '../components/ui/Feedback'
@@ -106,9 +106,10 @@ export default function Browse() {
         </Alert>
       )}
 
-      {!itemsError && !initialLoading && (
+      {!itemsError && (
+        // Always rendered (empty while loading) so the grid below doesn't move when the count arrives.
         <p className="result-count" role="status">
-          {shown.length === 1 ? '1 report' : `${shown.length} reports`}{filtered ? ' match your filters' : ''}
+          {initialLoading ? '' : `${shown.length === 1 ? '1 report' : `${shown.length} reports`}${filtered ? ' match your filters' : ''}`}
         </p>
       )}
 

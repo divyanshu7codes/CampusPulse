@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { CircleMarker, MapContainer, TileLayer, useMap, useMapEvents } from 'react-leaflet'
 import { AlertTriangle, CheckCircle2, Hand, Info, LocateFixed } from 'lucide-react'
 import { useApp } from '../../state/AppState'
 import { Button } from '../ui/Button'
+import { LocationPickerMap } from './LazyMaps'
 
 export type Coordinates = { latitude: string; longitude: string }
 
@@ -25,29 +25,6 @@ const RETRYABLE = new Set<Status>(['unavailable', 'timeout'])
 const STATUS_ICON = { success: CheckCircle2, warning: AlertTriangle, info: Info }
 /** GeolocationPositionError codes: 1 permission denied, 2 position unavailable, 3 timeout. */
 const FAILURE: Record<number, Status> = { 1: 'denied', 2: 'unavailable', 3: 'timeout' }
-
-function ClickToPlace({ onPick }: { onPick: (lat: number, lng: number) => void }) {
-  useMapEvents({ click: event => onPick(event.latlng.lat, event.latlng.lng) })
-  return null
-}
-
-function Recenter({ lat, lng }: { lat: number; lng: number }) {
-  const map = useMap()
-  useEffect(() => {
-    if (!map.getBounds().contains([lat, lng])) map.setView([lat, lng])
-  }, [lat, lng, map])
-  return null
-}
-
-/** On touch screens one-finger drags scroll the page; panning is switched on only while "Move map" is pressed. */
-function TouchPanning({ enabled }: { enabled: boolean }) {
-  const map = useMap()
-  useEffect(() => {
-    if (enabled) map.dragging.enable()
-    else map.dragging.disable()
-  }, [enabled, map])
-  return null
-}
 
 const round = (value: number) => String(Math.round(value * 1e6) / 1e6)
 const coarsePointer = () => typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches
@@ -136,12 +113,7 @@ export function LocationPicker({ value, onChange, error }: { value: Coordinates;
         {shown && <><StatusIcon size={15} aria-hidden="true" /><span>{shown.text}</span></>}
       </p>
       <div className={`map-frame map-picker ${touch && panning ? 'is-panning' : ''}`} aria-describedby="map-hint">
-        <MapContainer center={valid ? [lat, lng] : campusCenter} zoom={16} scrollWheelZoom={false} style={{ height: '100%', width: '100%' }}>
-          <TileLayer attribution="&copy; OpenStreetMap contributors" url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
-          <ClickToPlace onPick={pickOnMap} />
-          {touch && <TouchPanning enabled={panning} />}
-          {valid && <><CircleMarker center={[lat, lng]} radius={11} pathOptions={{ color: '#1b4432', fillColor: '#3d7a5c', fillOpacity: 0.85, weight: 3 }} /><Recenter lat={lat} lng={lng} /></>}
-        </MapContainer>
+        <LocationPickerMap center={valid ? [lat, lng] : campusCenter} pin={valid ? [lat, lng] : null} touch={touch} panning={panning} onPick={pickOnMap} />
       </div>
       <details className="coords-details" open={coordsOpen} onToggle={event => setCoordsOpen(event.currentTarget.open)}>
         <summary>Enter exact coordinates</summary>

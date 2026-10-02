@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import { CircleMarker, MapContainer, Popup, TileLayer, useMap } from 'react-leaflet'
 import { latLngBounds } from 'leaflet'
+import 'leaflet/dist/leaflet.css' // with the map code, not on every page (loaded through LazyMaps)
 import { Item } from '../../api'
 import { itemHref, STATUS_LABEL } from '../../lib/items'
 import { Link } from '../../lib/router'
