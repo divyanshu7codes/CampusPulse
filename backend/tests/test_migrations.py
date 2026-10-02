@@ -113,7 +113,7 @@ def test_fresh_database_upgrade_to_head_creates_application_tables(tmp_path, mon
     with engine.connect() as connection:
         table_names = set(inspect(connection).get_table_names())
         assert {"users", "items", "claims", "match_feedback"}.issubset(table_names)
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261005_0010"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261006_0011"
         assert "admin_audit_events" in table_names
         item_columns = {column["name"] for column in inspect(connection).get_columns("items")}
         assert {"text_embedding", "location", "image_embedding_provider", "text_embedding_provider"}.issubset(item_columns)
@@ -520,7 +520,7 @@ def test_0010_adds_append_only_audit_log_without_touching_data(tmp_path, monkeyp
         before = {table: connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all() for table in tables}
     engine.dispose()
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261005_0010")  # this revision only; later revisions have their own tests
     engine = create_engine(database_url)
     with engine.begin() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261005_0010"
@@ -588,4 +588,114 @@ def test_0010_downgrade_and_reapply(tmp_path, monkeypatch):
         assert "admin_audit_events" in inspect(connection).get_table_names()
         triggers = set(connection.execute(text("SELECT name FROM sqlite_master WHERE type = 'trigger'")).scalars())
         assert triggers == {"admin_audit_events_no_update", "admin_audit_events_no_delete"}
+    engine.dispose()
+
+
+def _audit_0011_db(tmp_path, monkeypatch, name):
+    """0005 seed data upgraded to 0010, plus one 0010-era audit row, then upgraded to 0011."""
+    database_url = f"sqlite:///{(tmp_path / name).as_posix()}"
+    config = _config(database_url, monkeypatch)
+    command.upgrade(config, "20260929_0005")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        _seed_0005(connection)
+    engine.dispose()
+    command.upgrade(config, "20261005_0010")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        connection.execute(text(AUDIT_INSERT), {"college": 1, "actor_type": "cli", "actor": None, "action": "admin.grant",
+                                                "target_type": "user"})
+        before = {table: connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all()
+                  for table in ("colleges", "users", "items", "claims", "admin_audit_events")}
+    engine.dispose()
+    command.upgrade(config, "head")
+    return database_url, config, before
+
+
+def test_0011_adds_active_status_and_account_audit_actions(tmp_path, monkeypatch):
+    database_url, _, before = _audit_0011_db(tmp_path, monkeypatch, "status.db")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261006_0011"
+        users = connection.execute(text("SELECT * FROM users ORDER BY id")).mappings().all()
+        assert [row["status"] for row in users] == ["active", "active"]  # nobody is suspended by the migration
+        assert [{k: v for k, v in row.items() if k != "status"} for row in users] == [dict(r) for r in before["users"]]
+        for table in ("colleges", "items", "claims", "admin_audit_events"):  # audit rows are copied unchanged
+            assert connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all() == before[table]
+        status = next(c for c in inspect(connection).get_columns("users") if c["name"] == "status")
+        assert status["nullable"] is False
+        assert "ck_users_status" in {c["name"] for c in inspect(connection).get_check_constraints("users")}
+        checks = {c["name"] for c in inspect(connection).get_check_constraints("admin_audit_events")}
+        assert {"ck_admin_audit_events_action", "ck_admin_audit_events_target_type", "ck_admin_audit_events_actor_type",
+                "ck_admin_audit_events_actor"} <= checks
+        fks = {fk["name"] for fk in inspect(connection).get_foreign_keys("admin_audit_events")}
+        assert {"fk_admin_audit_events_college_id", "fk_admin_audit_events_actor_same_college"} <= fks
+        indexes = {ix["name"] for ix in inspect(connection).get_indexes("admin_audit_events")}
+        assert {"ix_admin_audit_events_college_created", "ix_admin_audit_events_actor_created",
+                "ix_admin_audit_events_college_target"} <= indexes
+
+        connection.execute(text("PRAGMA foreign_keys=ON"))
+        connection.execute(text("UPDATE users SET status = 'suspended' WHERE id = 2"))
+        with pytest.raises(Exception):
+            with connection.begin_nested():
+                connection.execute(text("UPDATE users SET status = 'deleted' WHERE id = 2"))
+        for action in ("user.suspend", "user.reactivate"):
+            connection.execute(text(AUDIT_INSERT), {"college": 1, "actor_type": "user", "actor": 1, "action": action,
+                                                    "target_type": "user"})
+        with pytest.raises(Exception):
+            with connection.begin_nested():
+                connection.execute(text(AUDIT_INSERT), {"college": 1, "actor_type": "user", "actor": 1, "action": "user.delete",
+                                                        "target_type": "user"})
+        for statement in ("UPDATE admin_audit_events SET action = 'admin.revoke'", "DELETE FROM admin_audit_events"):
+            with pytest.raises(Exception, match="append-only"):  # the rebuilt table is still append-only
+                with connection.begin_nested():
+                    connection.execute(text(statement))
+        assert connection.execute(text("SELECT COUNT(*) FROM admin_audit_events")).scalar_one() == 3
+    engine.dispose()
+
+
+def test_0011_downgrade_refuses_to_lose_suspensions_or_audit_history(tmp_path, monkeypatch):
+    database_url, config, _ = _audit_0011_db(tmp_path, monkeypatch, "status-refuse.db")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE users SET status = 'suspended' WHERE id = 2"))
+    engine.dispose()
+    with pytest.raises(RuntimeError, match="1 suspended account"):
+        command.downgrade(config, "20261005_0010")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261006_0011"
+        connection.execute(text("UPDATE users SET status = 'active' WHERE id = 2"))
+        connection.execute(text(AUDIT_INSERT), {"college": 1, "actor_type": "user", "actor": 1, "action": "user.reactivate",
+                                                "target_type": "user"})
+    engine.dispose()
+    with pytest.raises(RuntimeError, match="1 account-status audit event"):
+        command.downgrade(config, "20261005_0010")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT COUNT(*) FROM admin_audit_events")).scalar_one() == 2
+    engine.dispose()
+
+
+def test_0011_downgrade_and_reapply(tmp_path, monkeypatch):
+    database_url, config, before = _audit_0011_db(tmp_path, monkeypatch, "status-roundtrip.db")
+    command.downgrade(config, "20261005_0010")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261005_0010"
+        assert "status" not in {c["name"] for c in inspect(connection).get_columns("users")}
+        for table, rows in before.items():
+            assert connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all() == rows
+        triggers = set(connection.execute(text("SELECT name FROM sqlite_master WHERE type = 'trigger'")).scalars())
+        assert triggers == {"admin_audit_events_no_update", "admin_audit_events_no_delete"}
+        with pytest.raises(Exception):  # the 0010 allow-list is back
+            with connection.begin_nested():
+                connection.execute(text(AUDIT_INSERT), {"college": 1, "actor_type": "user", "actor": 1,
+                                                        "action": "user.suspend", "target_type": "user"})
+    engine.dispose()
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261006_0011"
+        assert connection.execute(text("SELECT COUNT(*) FROM users WHERE status = 'active'")).scalar_one() == 2
     engine.dispose()

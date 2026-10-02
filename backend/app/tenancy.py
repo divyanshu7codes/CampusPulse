@@ -14,7 +14,7 @@ from fastapi import Depends, HTTPException
 from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
-from app.models import Claim, College, Item, MembershipPolicy, Notification, User
+from app.models import Claim, College, Item, MembershipPolicy, Notification, User, UserStatus
 from app.security import current_user, verify_join_code
 
 DOMAIN_PATTERN = re.compile(r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
@@ -27,6 +27,8 @@ CODE_POLICIES = {MembershipPolicy.join_code, MembershipPolicy.email_domain_or_jo
 
 REPORT_NOT_FOUND = "Report not found"
 CLAIM_NOT_FOUND = "Claim not found"
+USER_NOT_FOUND = "User not found"
+ACCOUNT_SUSPENDED = "This account is suspended. Contact your college admin."
 
 
 def normalize_domain(domain: str) -> str:
@@ -75,7 +77,12 @@ def membership_allowed(college: College, email: str, join_code: str | None) -> b
 
 
 def current_member(user: User = Depends(current_user)) -> User:
-    """Authenticated user whose college is active. All tenant-scoped endpoints depend on this."""
+    """Authenticated, non-suspended user whose college is active. All tenant-scoped endpoints depend on this.
+
+    The user row is loaded on every request, so a suspension takes effect for tokens issued before it.
+    """
+    if user.status != UserStatus.active.value:
+        raise HTTPException(403, ACCOUNT_SUSPENDED)
     if user.college_id is None or user.college is None:
         raise HTTPException(403, "Your account is not assigned to a college")
     if not user.college.is_active:
@@ -100,6 +107,20 @@ def college_admin(user: User = Depends(verified_member)) -> User:
     """Verified admins manage only their own college; every admin query is still college-scoped."""
     if not user.is_admin:
         raise HTTPException(403, "Admin access required")
+    return user
+
+
+def users_in_college(user: User) -> Select:
+    return select(User).where(User.college_id == user.college_id)
+
+
+def get_user_for_admin(db: Session, user_id: int, admin: User, *, for_update: bool = False) -> User:
+    query = users_in_college(admin).where(User.id == user_id)
+    if for_update:
+        query = query.with_for_update(of=User)  # lock the user row only (college is eager-joined)
+    user = db.scalar(query)
+    if not user:
+        raise HTTPException(404, USER_NOT_FOUND)
     return user
 
 

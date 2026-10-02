@@ -55,6 +55,12 @@ class MembershipPolicy(str, Enum):
     email_domain_and_join_code = "email_domain_and_join_code"
 
 
+class UserStatus(str, Enum):
+    """Account status set by college admins. Accounts are never deleted; suspended ones are refused by current_member."""
+    active = "active"
+    suspended = "suspended"
+
+
 def now_utc():
     return datetime.now(timezone.utc)
 
@@ -81,7 +87,10 @@ class College(Base):
 class User(Base):
     __tablename__ = "users"
     # (id, college_id) is a referenceable key so items/claims can require same-college users at the database level.
-    __table_args__ = (UniqueConstraint("id", "college_id", name="uq_users_id_college_id"),)
+    __table_args__ = (
+        UniqueConstraint("id", "college_id", name="uq_users_id_college_id"),
+        CheckConstraint("status IN ('active', 'suspended')", name="ck_users_status"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     college_id: Mapped[int] = mapped_column(ForeignKey("colleges.id", name="fk_users_college_id"), index=True)
     name: Mapped[str] = mapped_column(String(100))
@@ -91,6 +100,7 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     # Set only by app.verification after a valid emailed link is confirmed. NULL = unverified.
     email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default=UserStatus.active.value, server_default=UserStatus.active.value)
     college = relationship("College", foreign_keys=[college_id], lazy="joined")
 
     @property
@@ -263,7 +273,8 @@ class ItemImageAnalysis(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 
-AUDIT_ACTIONS = ("claim.approve", "claim.reject", "claim.auto_reject", "admin.grant", "admin.revoke", "admin.auto_grant")
+AUDIT_ACTIONS = ("claim.approve", "claim.reject", "claim.auto_reject", "admin.grant", "admin.revoke", "admin.auto_grant",
+                 "user.suspend", "user.reactivate")
 AUDIT_TARGET_TYPES = ("claim", "user")
 # user = a signed-in member (actor_id set); cli = the server-shell operator CLI; system = an automatic rule
 # (e.g. ADMIN_EMAIL after verification). cli/system rows have no actor_id: no placeholder account exists.
@@ -306,7 +317,7 @@ class AdminAuditEvent(Base):
 
 
 AUDIT_APPEND_ONLY_MESSAGE = "admin_audit_events is append-only"
-# Migration 20261005_0010 holds a frozen copy, so create_all (tests) and Alembic build the same guards.
+# Migrations 20261005_0010/20261006_0011 hold frozen copies, so create_all (tests) and Alembic build the same guards.
 AUDIT_TRIGGER_DDL = {
     "sqlite": [
         f"CREATE TRIGGER admin_audit_events_no_update BEFORE UPDATE ON admin_audit_events "

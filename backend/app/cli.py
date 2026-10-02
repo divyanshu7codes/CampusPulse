@@ -180,6 +180,8 @@ def _set_admin(db, email: str, value: bool) -> None:
     if value and user.email_verified_at is None:
         # There is deliberately no command that marks an email verified.
         raise CliError(f"{user.email} has not verified their college email; admins must verify before they can be granted")
+    if value and user.status != "active":
+        raise CliError(f"{user.email} is suspended; reactivate the account before granting admin")
     previous = bool(user.is_admin)
     user.is_admin = value
     if previous != value:

@@ -125,7 +125,7 @@ def confirm_token(db: Session, token: str) -> bool:
 def _grant_configured_admin(db: Session, user: User) -> None:
     """First verification of ADMIN_EMAIL: make it an admin of its own college only. Does not commit."""
     configured = normalize_email(settings.admin_email or "")
-    if not configured or normalize_email(user.email) != configured or user.is_admin:
+    if not configured or normalize_email(user.email) != configured or user.is_admin or user.status != "active":
         return
     user.is_admin = True
     audit.record_event(db, action="admin.auto_grant", college_id=user.college_id, target_id=user.id, actor_type="system",

@@ -16,8 +16,8 @@ from app.ai import get_image_provider, sanitize_uploaded_image
 from app.config import settings
 from app.db import Base, engine, get_db
 from app.matching import matches_for
-from app.models import Claim, ClaimStatus, College, Item, ItemStatus, MembershipPolicy, User
-from app.schemas import (AdminAuditEventOut, ClaimCreate, ClaimOut, ClaimQuestionOut, ClaimReceipt, ClaimReview, CollegePublic, CollegeStats,
+from app.models import Claim, ClaimStatus, College, Item, ItemStatus, MembershipPolicy, User, UserStatus
+from app.schemas import (AdminAuditEventOut, AdminUserOut, AdminUserStatusIn, ClaimCreate, ClaimOut, ClaimQuestionOut, ClaimReceipt, ClaimReview, CollegePublic, CollegeStats,
                          DashboardOut, ImageAnalysisOut, ItemCreate, ItemOut, LoginIn, MatchOut, NotificationOut, ReadAllIn, ReadAllOut,
                          RegisterIn, TokenOut, UnreadCountOut, UserOut, VerificationConfirmIn, VerificationConfirmOut,
                          VerificationSendOut)
@@ -25,9 +25,9 @@ from app import audit, notifications, verification
 from app.vision import ImageIntelligenceService
 from app.vision import store as vision_store
 from app.security import create_token, hash_password, hash_verification_answer, verify_password, verify_verification_answer
-from app.tenancy import (CODE_POLICIES, DOMAIN_POLICIES, claims_in_college, college_admin, current_member, ensure_same_college,
-                         get_claim_for_user, get_item_for_user, items_in_college, membership_allowed, registration_open,
-                         verified_member)
+from app.tenancy import (ACCOUNT_SUSPENDED, CODE_POLICIES, DOMAIN_POLICIES, claims_in_college, college_admin, current_member,
+                         ensure_same_college, get_claim_for_user, get_item_for_user, get_user_for_admin, items_in_college,
+                         membership_allowed, registration_open, users_in_college, verified_member)
 
 Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="Campus Lost & Found AI", version="1.0.0", description="Campus item recovery with explainable multimodal matching.")
@@ -126,6 +126,8 @@ def login(payload: LoginIn, db: Session = Depends(get_db)):
     user = db.scalar(select(User).where(User.email == payload.email.lower()))
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(401, "Email or password is incorrect")
+    if user.status != UserStatus.active.value:  # only after a correct password, so it reveals nothing to guessers
+        raise HTTPException(403, ACCOUNT_SUSPENDED)
     return {"access_token": create_token(user.id), "user": user}
 
 
@@ -411,6 +413,55 @@ def admin_audit_log(limit: int = Query(50, ge=1), before_id: int | None = Query(
                     db: Session = Depends(get_db), admin: User = Depends(college_admin)):
     """Read-only. Always the admin's own college: there is no college parameter to override it."""
     return audit.list_events(db, admin, limit=limit, before_id=before_id, action=action, target_type=target_type)
+
+
+# --- admin user management ----------------------------------------------------------------
+# Scope: list, inspect, suspend and reactivate accounts in the admin's own college. Accounts are never deleted,
+# and email, password and college can't be changed here. Admin role changes are deliberately NOT exposed over
+# HTTP: `python -m app.cli admins grant|revoke` on the server is the control plane for roles (verified users only,
+# audited). There is no rate limiting on these endpoints yet (none exists project-wide besides the verification
+# resend limits); dedicated admin rate limiting is left for a later security-hardening step.
+ADMIN_USERS_MAX_PAGE = 100
+
+
+@app.get("/api/admin/users", response_model=list[AdminUserOut])
+def admin_list_users(limit: int = Query(50, ge=1), before_id: int | None = Query(None, ge=1),
+                     db: Session = Depends(get_db), admin: User = Depends(college_admin)):
+    """Newest accounts first (id descending); page with before_id. Always the admin's own college."""
+    query = users_in_college(admin)
+    if before_id is not None:
+        query = query.where(User.id < before_id)
+    return db.scalars(query.order_by(User.id.desc()).limit(min(limit, ADMIN_USERS_MAX_PAGE))).all()
+
+
+@app.get("/api/admin/users/{user_id}", response_model=AdminUserOut)
+def admin_get_user(user_id: int, db: Session = Depends(get_db), admin: User = Depends(college_admin)):
+    return get_user_for_admin(db, user_id, admin)  # 404 outside the admin's college
+
+
+@app.patch("/api/admin/users/{user_id}/status", response_model=AdminUserOut)
+def admin_set_user_status(user_id: int, payload: AdminUserStatusIn, db: Session = Depends(get_db),
+                          admin: User = Depends(college_admin)):
+    """Suspend or reactivate a member. Repeating the current status is a no-op (no audit event).
+
+    Admins can't change their own status, and can't suspend another admin: an admin's role must first be
+    revoked with the server CLI, so no admin can lock the others (or the college) out over HTTP.
+    """
+    if user_id == admin.id:
+        raise HTTPException(403, "You can't change your own account status")
+    target = get_user_for_admin(db, user_id, admin, for_update=True)
+    previous = target.status
+    if payload.status == previous:
+        return target
+    if payload.status == UserStatus.suspended.value and target.is_admin:
+        raise HTTPException(409, "Admins can't be suspended. Revoke admin access with the server CLI first.")
+    target.status = payload.status
+    audit.record_event(db, action="user.suspend" if payload.status == UserStatus.suspended.value else "user.reactivate",
+                       college_id=admin.college_id, target_id=target.id, actor=admin,
+                       details={"previous_status": previous, "new_status": payload.status, "actor_role": "admin"})
+    db.commit()
+    db.refresh(target)
+    return target
 
 
 @app.get("/api/notifications", response_model=list[NotificationOut])

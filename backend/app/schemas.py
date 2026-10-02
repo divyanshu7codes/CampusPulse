@@ -249,6 +249,25 @@ class AdminAuditEventOut(BaseModel):
         return value or {}
 
 
+class AdminUserOut(BaseModel):
+    """An account as its college's admins see it. No password hash, tokens, college_id or AI data."""
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    name: str
+    email: EmailStr
+    email_verified: bool
+    email_verified_at: datetime | None
+    is_admin: bool
+    status: Literal["active", "suspended"]
+    created_at: datetime
+
+
+class AdminUserStatusIn(BaseModel):
+    """Only the account status can be changed here: never email, password, college or admin role."""
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["active", "suspended"]
+
+
 class UnreadCountOut(BaseModel):
     count: int
 

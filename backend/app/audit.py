@@ -16,20 +16,24 @@ from sqlalchemy.orm import Session
 
 from app.models import AUDIT_ACTIONS, AUDIT_ACTOR_TYPES, AdminAuditEvent, User
 
-AuditAction = Literal["claim.approve", "claim.reject", "claim.auto_reject", "admin.grant", "admin.revoke", "admin.auto_grant"]
+AuditAction = Literal["claim.approve", "claim.reject", "claim.auto_reject", "admin.grant", "admin.revoke", "admin.auto_grant",
+                      "user.suspend", "user.reactivate"]
 AuditTargetType = Literal["claim", "user"]
 ActorType = Literal["user", "cli", "system"]
 
 TARGET_TYPE_FOR = {
     "claim.approve": "claim", "claim.reject": "claim", "claim.auto_reject": "claim",
     "admin.grant": "user", "admin.revoke": "user", "admin.auto_grant": "user",
+    "user.suspend": "user", "user.reactivate": "user",
 }
 assert set(TARGET_TYPE_FOR) == set(AUDIT_ACTIONS)
 
 CLAIM_STATUSES = {"pending", "approved", "rejected"}
+ACCOUNT_STATUSES = {"active", "suspended"}
 DETAIL_RULES: dict[str, object] = {
-    "previous_status": CLAIM_STATUSES,
-    "new_status": CLAIM_STATUSES,
+    "previous_status": CLAIM_STATUSES | ACCOUNT_STATUSES,
+    "new_status": CLAIM_STATUSES | ACCOUNT_STATUSES,
+    "actor_role": {"admin"},
     "review": {"explicit", "automatic"},
     "reviewer_role": {"owner", "admin"},
     "item_id": int,
