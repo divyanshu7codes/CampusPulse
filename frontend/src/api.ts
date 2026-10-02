@@ -17,12 +17,38 @@ export type ClaimRecord = ClaimReceipt & { college_id:number; claimant_id:number
 export type NotificationType = 'MATCH_FOUND'|'CLAIM_SUBMITTED'|'CLAIM_APPROVED'|'CLAIM_REJECTED'|'ITEM_RECOVERED'
 /** Server-generated notification for the signed-in user (always scoped to their own college). */
 export type Notification = { id:number; type:NotificationType; title:string; message:string; related_item_id:number|null; related_claim_id:number|null; is_read:boolean; created_at:string; read_at:string|null }
-const token = () => localStorage.getItem('token') || ''
+/* Session token: the only place the JWT is read, stored or cleared (localStorage 'token', as before). */
+const TOKEN_KEY = 'token'
+export const sessionToken = () => localStorage.getItem(TOKEN_KEY) || ''
+export const storeSessionToken = (value:string) => localStorage.setItem(TOKEN_KEY, value)
+export const clearSessionToken = () => localStorage.removeItem(TOKEN_KEY)
+
+/** Endpoints whose 401 is an ordinary form error (wrong password, bad link), never an expired session. */
+const SESSION_NEUTRAL = new Set(['/api/auth/login', '/api/auth/register', '/api/auth/verify-email/confirm'])
+const sessionExpiredListeners = new Set<() => void>()
+/** Subscribe to "the stored session was rejected by the server". Returns an unsubscribe function. */
+export function onSessionExpired(listener:() => void) {
+  sessionExpiredListeners.add(listener)
+  return () => { sessionExpiredListeners.delete(listener) }
+}
+/**
+ * A 401 for a request that carried the *currently stored* token means that session is over: clear it
+ * and tell listeners once. Simultaneous failures of the same session find the token already gone and
+ * stay quiet; a late failure from an older session never clears a newer sign-in.
+ */
+function sessionRejected(sentToken:string, path:string) {
+  if (!sentToken || SESSION_NEUTRAL.has(path) || sessionToken() !== sentToken) return
+  clearSessionToken()
+  sessionExpiredListeners.forEach(listener => listener())
+}
+
 async function request<T>(path:string, init:RequestInit={}):Promise<T> {
   const headers = new Headers(init.headers)
-  if (token()) headers.set('Authorization', `Bearer ${token()}`)
+  const sentToken = sessionToken()
+  if (sentToken) headers.set('Authorization', `Bearer ${sentToken}`)
   if (init.body && !(init.body instanceof FormData)) headers.set('Content-Type','application/json')
   const res = await fetch(`${API}${path}`, {...init, headers})
+  if (res.status === 401) sessionRejected(sentToken, path.split('?')[0])
   if (!res.ok) {
     const data = await res.json().catch(()=>({}))
     const detail = data.detail

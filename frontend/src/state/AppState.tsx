@@ -1,6 +1,7 @@
 import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { api, ClaimRecord, College, Item } from '../api'
+import { api, ClaimRecord, clearSessionToken, College, Item, onSessionExpired, sessionToken, storeSessionToken } from '../api'
 import { CAMPUS_CENTER } from '../lib/items'
+import { loginHref, navigate } from '../lib/router'
 
 export type User = {
   id: number; name: string; email: string; is_admin: boolean; college_id: number; college: College
@@ -52,12 +53,14 @@ type AppState = {
 
 /** How often the unread count is re-checked while the tab is visible. */
 const UNREAD_POLL_MS = 60_000
+/** Pages that already handle a signed-out visitor; an expired session there never redirects (no loops). */
+const SIGNED_OUT_PAGES = new Set(['/login', '/register', '/verify-email'])
 
 const Context = createContext<AppState | null>(null)
 
 export function AppStateProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
-  const [sessionLoading, setSessionLoading] = useState(() => Boolean(localStorage.getItem('token')))
+  const [sessionLoading, setSessionLoading] = useState(() => Boolean(sessionToken()))
   const [items, setItems] = useState<Item[]>([])
   const [itemsLoading, setItemsLoading] = useState(true)
   const [itemsError, setItemsError] = useState('')
@@ -83,10 +86,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
   // The server is the only source of notification state; nothing is kept in localStorage.
   const checkUnread = useCallback(async (fromPoll: boolean) => {
-    if (!localStorage.getItem('token')) return
+    if (!sessionToken()) return
     try {
       const { count } = await api.unreadCount()
-      if (!localStorage.getItem('token')) return // signed out while the request was in flight
+      if (!sessionToken()) return // signed out while the request was in flight
       if (fromPoll && lastUnread.current !== null && count > lastUnread.current) notify('You have a new notification')
       lastUnread.current = count
       setUnreadCount(count)
@@ -105,7 +108,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       setItems([]); setClaims([]); setDashboard(null); setUnreadCount(0); lastUnread.current = null
       setItemsError(''); setItemsLoading(false)
     }
-    if (!localStorage.getItem('token')) {
+    if (!sessionToken()) {
       clearCampusData()
       setSessionLoading(false)
       return
@@ -116,6 +119,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       setUser(me)
     } catch (e) {
       console.warn(e)
+    }
+    if (!sessionToken()) {
+      // The session was rejected (or ended) while loading: nothing campus-scoped is fetched.
+      clearCampusData()
+      setSessionLoading(false)
+      return
     }
     if (me && !me.email_verified) {
       clearCampusData()
@@ -158,23 +167,39 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   }, [user?.id, user?.email_verified, checkUnread])
 
   const completeSignIn = useCallback(async (accessToken: string) => {
-    localStorage.setItem('token', accessToken)
+    storeSessionToken(accessToken)
     setSessionLoading(true)
     await refresh()
   }, [refresh])
 
-  const signOut = useCallback(() => {
-    localStorage.removeItem('token')
+  /** Shared by sign-out and session expiry: the token and every user-scoped value are dropped. */
+  const clearSession = useCallback(() => {
+    clearSessionToken()
     setUser(null)
     setItems([])
+    setItemsError('')
+    setItemsLoading(false)
     setExtraItems({})
     setClaims([])
     setDashboard(null)
     setUnreadCount(0)
     lastUnread.current = null
     setSessionLoading(false)
+  }, [])
+
+  const signOut = useCallback(() => {
+    clearSession()
     notify('Signed out')
-  }, [notify])
+  }, [clearSession, notify])
+
+  // The API client reports a rejected session once (it has already removed the token). Clear the
+  // in-memory session and send the person to sign in, returning them to this page (path and query only).
+  useEffect(() => onSessionExpired(() => {
+    clearSession()
+    notify('Your session has ended. Sign in again to continue.')
+    const path = window.location.pathname.replace(/\/+$/, '') || '/'
+    if (!SIGNED_OUT_PAGES.has(path)) navigate(loginHref(), { replace: true })
+  }), [clearSession, notify])
 
   const rememberItem = useCallback((item: Item) => {
     setExtraItems(prev => ({ ...prev, [item.id]: item }))

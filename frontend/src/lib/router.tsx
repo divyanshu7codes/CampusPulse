@@ -63,14 +63,32 @@ export function Link({ to, replace, onClick, ...rest }: LinkProps) {
   return <a href={to} onClick={handle} {...rest} />
 }
 
-/** Sign-in link that returns the person to where they were. */
+/** Pages that must never be a post-sign-in destination (they would loop back to sign-in). */
+const AUTH_PAGES = ['/login', '/register']
+
+/** Sign-in link that returns the person to where they were (path and query only, never the #fragment). */
 export const loginHref = (next?: string) => {
   const target = next ?? (window.location.pathname + window.location.search)
-  return target && !target.startsWith('/login') && !target.startsWith('/register')
+  return target && !AUTH_PAGES.some(page => target.startsWith(page))
     ? `/login?next=${encodeURIComponent(target)}`
     : '/login'
 }
 
-/** Only allow same-origin relative redirects after sign-in. */
-export const safeNext = (value: string | null) =>
-  value && value.startsWith('/') && !value.startsWith('//') ? value : '/browse'
+/**
+ * Only same-origin, in-app paths are allowed after sign-in. The value is resolved the way a browser
+ * would ("/\\evil.example" and "//evil.example" are other origins), and only its path and query are kept.
+ */
+export const safeNext = (value: string | null) => {
+  const fallback = '/browse'
+  if (!value || !value.startsWith('/')) return fallback
+  try {
+    // Backslashes and control characters are never part of an app path, encoded ("%5C") or not.
+    if (/[\u0000-\u001f\\]/.test(value) || /[\u0000-\u001f\\]/.test(decodeURIComponent(value))) return fallback
+    const url = new URL(value, window.location.origin)
+    if (url.origin !== window.location.origin) return fallback
+    const path = url.pathname + url.search
+    return AUTH_PAGES.includes(url.pathname) ? fallback : path
+  } catch {
+    return fallback
+  }
+}
