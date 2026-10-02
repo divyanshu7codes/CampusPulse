@@ -312,7 +312,7 @@ def test_item_and_list_endpoints_never_expose_analysis():
     upload(token, item["id"], png("red"), SENSITIVE_OCR)
     row = analysis_row(item["id"])
     expected_keys = {"id", "college_id", "owner_id", "status", "title", "description", "category", "location_name",
-                     "latitude", "longitude", "occurred_at", "image_path", "image_metadata", "created_at"}
+                     "latitude", "longitude", "occurred_at", "image_path", "image_metadata", "moderation_status", "created_at"}
     for viewer in (token, other):
         detail = client.get(f"/api/items/{item['id']}", headers=auth(viewer))
         listing = client.get("/api/items", headers=auth(viewer))

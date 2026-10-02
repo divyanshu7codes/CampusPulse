@@ -24,10 +24,13 @@ from sqlalchemy import exists, func, literal, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.ai import normalized_text
-from app.models import Item, ItemImageAnalysis, ItemStatus
+from app.models import Item, ItemImageAnalysis, ItemStatus, ModerationStatus
 from app.vision.evidence import match_evidence
 from app.vision.similarity import (COMMON_FINGERPRINT_ITEMS, TextEvidence, attribute_similarity, color_similarity,
                                    identifier_match, is_brand_or_model, ocr_similarity, safe_report_words)
+
+ACTIVE_LISTING = ModerationStatus.active.value  # hidden listings are never match candidates
+HIDDEN_LISTING = ModerationStatus.hidden.value
 
 GROUP_WEIGHTS = {"item": 0.65, "context": 0.35}
 ITEM_WEIGHTS = {"image": 0.35, "text": 0.25, "ocr": 0.15, "color": 0.10, "attributes": 0.05}
@@ -280,6 +283,7 @@ def vector_neighbours(db: Session, item: Item, column: str, provider_column: str
     query = text(f"""
         SELECT id FROM items
         WHERE college_id = :college_id AND status = CAST(:status AS itemstatus) AND id <> :item_id
+          AND moderation_status = 'active'
           AND {column} IS NOT NULL AND {provider_column} = :provider
         ORDER BY {column} <=> CAST(:vector AS vector)
         LIMIT :limit
@@ -298,8 +302,8 @@ def fingerprint_candidates(db: Session, item: Item, source: ItemImageAnalysis | 
     base = (select(ItemImageAnalysis.item_id, ItemImageAnalysis.identifier_hashes)
             .join(Item, (Item.id == ItemImageAnalysis.item_id) & (Item.college_id == ItemImageAnalysis.college_id))
             .where(ItemImageAnalysis.college_id == item.college_id, Item.college_id == item.college_id,
-                   Item.status == status, Item.id != item.id, ItemImageAnalysis.status == "done",
-                   ItemImageAnalysis.image_path == Item.image_path))
+                   Item.status == status, Item.id != item.id, Item.moderation_status == ACTIVE_LISTING,
+                   ItemImageAnalysis.status == "done", ItemImageAnalysis.image_path == Item.image_path))
     if db.bind.dialect.name == "postgresql":
         rows = db.execute(base.where(text("item_image_analyses.identifier_hashes::jsonb ?| CAST(:hashes AS text[])"))
                           .limit(EVIDENCE_CANDIDATE_LIMIT), {"hashes": hashes}).all()
@@ -330,7 +334,7 @@ def brand_candidates(db: Session, item: Item, source: ItemImageAnalysis | None, 
                                (literal(" ") + ItemImageAnalysis.search_text + literal(" ")).like(f"% {word} %"))
         conditions.append(or_(Item.title.ilike(pattern), Item.description.ilike(pattern), photo))
     query = (select(Item.id).where(Item.college_id == item.college_id, Item.status == status, Item.id != item.id,
-                                   or_(*conditions))
+                                   Item.moderation_status == ACTIVE_LISTING, or_(*conditions))
              .order_by(Item.created_at.desc(), Item.id.desc()).limit(EVIDENCE_CANDIDATE_LIMIT))
     return db.scalars(query).all()
 
@@ -338,14 +342,18 @@ def brand_candidates(db: Session, item: Item, source: ItemImageAnalysis | None, 
 def retrieve_candidates(db: Session, item: Item, context: MatchContext | None = None) -> list[Item]:
     """Union of vector, spatial, recency, fingerprint and brand-word candidates.
 
-    Every source is restricted to the source item's college, the opposite open status and
-    (for photo evidence) analyses of current photos.
+    Every source is restricted to the source item's college, the opposite open status, listings
+    not hidden by moderation and (for photo evidence) analyses of current photos. A hidden listing
+    has no candidates. Hiding deletes nothing, so a restored listing matches again as before.
     """
     if item.status == ItemStatus.resolved:
         return []
     college_id = _require_college(item)
+    if getattr(item, "moderation_status", None) == HIDDEN_LISTING:
+        return []
     status = _opposite_status(item)
-    base = select(Item).where(Item.college_id == college_id, Item.status == status, Item.id != item.id)
+    base = select(Item).where(Item.college_id == college_id, Item.status == status, Item.id != item.id,
+                              Item.moderation_status == ACTIVE_LISTING)
     if context is None:
         context = MatchContext(analyses=load_analyses(db, college_id, [item]), common_fingerprints=common_fingerprints(db, college_id))
     source = context.analyses.get(item.id)
@@ -353,7 +361,7 @@ def retrieve_candidates(db: Session, item: Item, context: MatchContext | None = 
 
     def add(rows):
         for row in rows:
-            if row.status != ItemStatus.resolved and row.college_id == college_id:
+            if row.status != ItemStatus.resolved and row.college_id == college_id and row.moderation_status != HIDDEN_LISTING:
                 found[row.id] = row
 
     def load(ids):
@@ -372,7 +380,7 @@ def retrieve_candidates(db: Session, item: Item, context: MatchContext | None = 
             spatial_ids = db.execute(text("""
                 SELECT id FROM items
                 WHERE college_id = :college_id AND status = CAST(:status AS itemstatus) AND id <> :item_id
-                  AND location IS NOT NULL
+                  AND moderation_status = 'active' AND location IS NOT NULL
                   AND ST_DWithin(location, ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography, 50000)
                 ORDER BY created_at DESC
                 LIMIT 250

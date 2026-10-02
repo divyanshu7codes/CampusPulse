@@ -11,10 +11,11 @@ record ids are not disclosed.
 import re
 
 from fastapi import Depends, HTTPException
-from sqlalchemy import Select, select
+from sqlalchemy import Select, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import Claim, College, Item, MembershipPolicy, Notification, User, UserStatus
+from app.models import (Claim, College, Item, ListingReport, MembershipPolicy, ModerationStatus, Notification, User,
+                        UserStatus)
 from app.security import current_user, verify_join_code
 
 DOMAIN_PATTERN = re.compile(r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
@@ -28,6 +29,7 @@ CODE_POLICIES = {MembershipPolicy.join_code, MembershipPolicy.email_domain_or_jo
 REPORT_NOT_FOUND = "Report not found"
 CLAIM_NOT_FOUND = "Claim not found"
 USER_NOT_FOUND = "User not found"
+LISTING_REPORT_NOT_FOUND = "Report not found"
 ACCOUNT_SUSPENDED = "This account is suspended. Contact your college admin."
 
 
@@ -136,6 +138,30 @@ def notifications_for(user: User) -> Select:
     """Only the caller's own notifications, and only within the caller's college."""
     return select(Notification).where(Notification.recipient_user_id == user.id,
                                       Notification.college_id == user.college_id)
+
+
+def visible_items_in_college(user: User) -> Select:
+    """Discovery scope: the college's listings minus hidden ones, except the member's own (My Activity)."""
+    return items_in_college(user).where(or_(Item.moderation_status == ModerationStatus.active.value,
+                                            Item.owner_id == user.id))
+
+
+def get_visible_item_for_user(db: Session, item_id: int, user: User, *, for_update: bool = False) -> Item:
+    """Like get_item_for_user, but a hidden listing is 404 for everyone except its owner and the college's admins."""
+    item = get_item_for_user(db, item_id, user, for_update=for_update)
+    if item.moderation_status != ModerationStatus.active.value and item.owner_id != user.id and not user.is_admin:
+        raise HTTPException(404, REPORT_NOT_FOUND)
+    return item
+
+
+def get_listing_report_for_admin(db: Session, report_id: int, admin: User, *, for_update: bool = False) -> ListingReport:
+    query = select(ListingReport).where(ListingReport.college_id == admin.college_id, ListingReport.id == report_id)
+    if for_update:
+        query = query.with_for_update()
+    report = db.scalar(query)
+    if not report:
+        raise HTTPException(404, LISTING_REPORT_NOT_FOUND)
+    return report
 
 
 def get_item_for_user(db: Session, item_id: int, user: User, *, for_update: bool = False) -> Item:

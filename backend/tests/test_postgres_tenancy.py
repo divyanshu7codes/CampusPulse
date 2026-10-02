@@ -85,7 +85,7 @@ def test_postgres_0006_backfill_constraints_and_data_preservation(pg_url):
     command.upgrade(config, "head")
     engine = create_engine(pg_url)
     with engine.begin() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261006_0011"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261007_0012"
         assert connection.execute(text("SELECT slug, membership_policy FROM colleges")).all() == [("default", "closed")]
         for table in ("users", "items", "claims"):
             assert connection.execute(text(f"SELECT COUNT(*) FROM {table} WHERE college_id IS NULL")).scalar_one() == 0
@@ -727,7 +727,9 @@ def test_postgres_0011_user_status_suspension_and_constraint_swap(pg_url):
         command.downgrade(config, "20261005_0010")
     engine = create_engine(pg_url)
     with engine.connect() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261006_0011"
+        # PostgreSQL runs the whole downgrade in one transaction: the refusal leaves everything at head.
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261007_0012"
+        assert connection.execute(text("SELECT COUNT(*) FROM users WHERE status IS NOT NULL")).scalar_one() >= 2
     engine.dispose()
 
 
@@ -744,4 +746,141 @@ def test_postgres_0011_downgrade_and_reapply_without_account_history(pg_url):
     engine = create_engine(pg_url)
     with engine.connect() as connection:
         assert "status" in {c["name"] for c in inspect(connection).get_columns("users")}
+    engine.dispose()
+
+
+def test_postgres_0012_listing_moderation_matching_and_downgrade_guard(pg_url):
+    config = _alembic(pg_url)
+    command.upgrade(config, "20261006_0011")
+    engine = create_engine(pg_url)
+    with engine.begin() as connection:
+        college_id = connection.execute(text(
+            "INSERT INTO colleges (slug,name,membership_policy,allowed_email_domains,center_latitude,center_longitude,"
+            "is_active,created_at) VALUES ('alpha','Alpha','email_domain',CAST(:domains AS json),28.6,77.2,true,now()) RETURNING id"),
+            {"domains": '["alpha.example"]'}).scalar_one()
+        old_user = connection.execute(text("INSERT INTO users (college_id,name,email,password_hash,is_admin,created_at) VALUES "
+                                           "(:college,'Old','old@alpha.example','x',false,now()) RETURNING id"),
+                                      {"college": college_id}).scalar_one()
+        connection.execute(text("INSERT INTO items (college_id,owner_id,status,title,description,category,location_name,latitude,"
+                                "longitude,occurred_at,image_metadata,created_at) VALUES (:college,:owner,'found','Old wallet','',"
+                                "'Other','Library',28.6,77.2,now(),'{}',now())"), {"college": college_id, "owner": old_user})
+        connection.execute(text("INSERT INTO admin_audit_events (college_id,actor_type,actor_id,action,target_type,target_id,created_at) "
+                                "VALUES (:college,'system',NULL,'admin.auto_grant','user',:user,now())"),
+                           {"college": college_id, "user": old_user})
+    engine.dispose()
+    command.upgrade(config, "head")
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy.exc import DBAPIError
+    from app.db import get_db
+    from app.main import app
+    from app.matching import retrieve_candidates
+    from app.models import Item, ListingReport, User
+
+    engine = create_engine(pg_url)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT moderation_status FROM items")).scalars().all() == ["active"]
+        assert connection.execute(text("SELECT COUNT(*) FROM admin_audit_events")).scalar_one() == 1
+        assert connection.execute(text("SELECT COUNT(*) FROM pg_trigger WHERE tgname = 'admin_audit_events_no_update_delete'")).scalar_one() == 1
+        indexes = {ix["name"]: ix for ix in inspect(connection).get_indexes("listing_reports")}
+        assert indexes["uq_listing_reports_one_open"]["unique"]
+    with engine.connect() as connection:
+        with pytest.raises(IntegrityError):
+            with connection.begin():
+                connection.execute(text("UPDATE items SET moderation_status = 'deleted'"))
+
+    def override():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    previous = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override
+    client = TestClient(app)
+    try:
+        def member(email, admin=False):
+            response = client.post("/api/auth/register", json={"name": "Member", "email": email, "password": "safe-password-123",
+                                                               "college_id": college_id})
+            assert response.status_code == 201, response.text
+            new_id = response.json()["user"]["id"]
+            _mark_verified(Session, new_id)
+            if admin:
+                with Session() as db:
+                    db.get(User, new_id).is_admin = True
+                    db.commit()
+            return {"Authorization": f"Bearer {response.json()['access_token']}"}, new_id
+
+        def post(headers, status, title):
+            body = {"status": status, "title": title, "description": "metal laptop with a red sticker", "category": "Electronics",
+                    "location_name": "Library", "latitude": 28.6, "longitude": 77.2,
+                    "occurred_at": datetime.now(timezone.utc).isoformat()}
+            response = client.post("/api/items", headers=headers, json=body)
+            assert response.status_code == 201, response.text
+            return response.json()["id"]
+
+        admin, _ = member("admin@alpha.example", admin=True)
+        finder, _ = member("finder@alpha.example")
+        loser, _ = member("loser@alpha.example")
+        reporter, _ = member("reporter@alpha.example")
+        found = post(finder, "found", "Silver laptop")
+        lost = post(loser, "lost", "Silver laptop")
+
+        def candidate_ids():
+            with Session() as db:
+                return {c.id for c in retrieve_candidates(db, db.get(Item, lost))}
+
+        assert found in candidate_ids()
+        assert client.post(f"/api/items/{found}/reports", headers=reporter, json={"reason": "suspicious"}).status_code == 201
+        assert client.post(f"/api/items/{found}/reports", headers=reporter, json={"reason": "suspicious"}).status_code == 409
+        [report_id] = [r["id"] for r in client.get("/api/admin/moderation/reports", headers=admin).json()]
+        hidden = client.patch(f"/api/admin/moderation/items/{found}", headers=admin, json={"status": "hidden", "report_id": report_id})
+        assert hidden.status_code == 200 and hidden.json()["moderation_status"] == "hidden"  # row lock on PostgreSQL
+        assert found not in candidate_ids()  # vector, spatial, recency and evidence queries all skip it
+        assert found not in [i["id"] for i in client.get("/api/items", headers=loser, params={"q": "silver"}).json()]
+        assert client.get(f"/api/items/{found}", headers=loser).status_code == 404
+        assert client.patch(f"/api/admin/moderation/reports/{report_id}", headers=admin, json={"status": "resolved"}).status_code == 200
+        assert client.patch(f"/api/admin/moderation/items/{found}", headers=admin, json={"status": "active"}).status_code == 200
+        assert found in candidate_ids()
+        assert [r["action"] for r in client.get("/api/admin/audit", headers=admin).json()] == [
+            "listing.restore", "listing.report_resolve", "listing.hide", "listing.report", "admin.auto_grant"]
+        with Session() as db:
+            stored = db.get(ListingReport, report_id)
+            assert stored.status == "resolved" and stored.resolved_by_id is not None
+        with engine.connect() as connection:
+            with pytest.raises(DBAPIError, match="append-only"):
+                with connection.begin():
+                    connection.execute(text("DELETE FROM admin_audit_events WHERE action LIKE 'listing.%'"))
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous
+        engine.dispose()
+
+    with pytest.raises(RuntimeError, match="listing report"):
+        command.downgrade(config, "20261006_0011")
+    engine = create_engine(pg_url)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261007_0012"
+        assert connection.execute(text("SELECT COUNT(*) FROM listing_reports")).scalar_one() == 1
+    engine.dispose()
+
+
+def test_postgres_0012_downgrade_and_reapply_without_moderation_history(pg_url):
+    config = _alembic(pg_url)
+    command.upgrade(config, "head")
+    command.downgrade(config, "20261006_0011")
+    engine = create_engine(pg_url)
+    with engine.begin() as connection:
+        assert "listing_reports" not in inspect(connection).get_table_names()
+        assert "moderation_status" not in {c["name"] for c in inspect(connection).get_columns("items")}
+        assert connection.execute(text("SELECT COUNT(*) FROM pg_trigger WHERE tgname = 'admin_audit_events_no_update_delete'")).scalar_one() == 1
+    engine.dispose()
+    command.upgrade(config, "head")
+    engine = create_engine(pg_url)
+    with engine.connect() as connection:
+        assert "listing_reports" in inspect(connection).get_table_names()
     engine.dispose()

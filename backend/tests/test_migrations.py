@@ -113,8 +113,8 @@ def test_fresh_database_upgrade_to_head_creates_application_tables(tmp_path, mon
     with engine.connect() as connection:
         table_names = set(inspect(connection).get_table_names())
         assert {"users", "items", "claims", "match_feedback"}.issubset(table_names)
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261006_0011"
-        assert "admin_audit_events" in table_names
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261007_0012"
+        assert {"admin_audit_events", "listing_reports"} <= table_names
         item_columns = {column["name"] for column in inspect(connection).get_columns("items")}
         assert {"text_embedding", "location", "image_embedding_provider", "text_embedding_provider"}.issubset(item_columns)
     engine.dispose()
@@ -255,7 +255,9 @@ def test_0006_backfills_existing_rows_into_one_closed_default_college(tmp_path, 
         after_items = connection.execute(text("SELECT * FROM items ORDER BY id")).mappings().all()
         after_claims = connection.execute(text("SELECT * FROM claims ORDER BY id")).mappings().all()
         # Every pre-existing value (photos, vectors, providers, statuses, hashes, reviews) is unchanged.
-        assert [{k: v for k, v in row.items() if k != "college_id"} for row in after_items] == [dict(row) for row in before_items]
+        assert [{k: v for k, v in row.items() if k not in ("college_id", "moderation_status")} for row in after_items] == [
+            dict(row) for row in before_items]
+        assert {row["moderation_status"] for row in after_items} == {"active"}  # 0012: nothing is hidden by a migration
         assert [{k: v for k, v in row.items() if k != "college_id"} for row in after_claims] == [dict(row) for row in before_claims]
         fks = {fk["name"] for fk in inspect(connection).get_foreign_keys("claims")}
         assert {"fk_claims_college_id", "fk_claims_item_same_college", "fk_claims_claimant_same_college",
@@ -608,7 +610,7 @@ def _audit_0011_db(tmp_path, monkeypatch, name):
         before = {table: connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all()
                   for table in ("colleges", "users", "items", "claims", "admin_audit_events")}
     engine.dispose()
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261006_0011")  # this revision only; later revisions have their own tests
     return database_url, config, before
 
 
@@ -693,9 +695,133 @@ def test_0011_downgrade_and_reapply(tmp_path, monkeypatch):
                 connection.execute(text(AUDIT_INSERT), {"college": 1, "actor_type": "user", "actor": 1,
                                                         "action": "user.suspend", "target_type": "user"})
     engine.dispose()
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261006_0011")
     engine = create_engine(database_url)
     with engine.connect() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261006_0011"
         assert connection.execute(text("SELECT COUNT(*) FROM users WHERE status = 'active'")).scalar_one() == 2
+    engine.dispose()
+
+
+REPORT_INSERT = ("INSERT INTO listing_reports (college_id, item_id, reporter_id, reason, details, status, resolved_by_id, resolved_at, "
+                 "created_at) VALUES (:college, :item, :reporter, :reason, NULL, :status, :resolver, :at, '2025-01-01')")
+
+
+def _moderation_0012_db(tmp_path, monkeypatch, name):
+    """0005 seed data upgraded to 0011, plus one 0011-era audit row, then upgraded to 0012."""
+    database_url = f"sqlite:///{(tmp_path / name).as_posix()}"
+    config = _config(database_url, monkeypatch)
+    command.upgrade(config, "20260929_0005")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        _seed_0005(connection)
+    engine.dispose()
+    command.upgrade(config, "20261006_0011")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        connection.execute(text(AUDIT_INSERT), {"college": 1, "actor_type": "user", "actor": 1, "action": "user.suspend",
+                                                "target_type": "user"})
+        before = {table: connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all()
+                  for table in ("colleges", "users", "items", "claims", "admin_audit_events")}
+    engine.dispose()
+    command.upgrade(config, "head")
+    return database_url, config, before
+
+
+def test_0012_adds_moderation_without_hiding_anything(tmp_path, monkeypatch):
+    database_url, _, before = _moderation_0012_db(tmp_path, monkeypatch, "moderation.db")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261007_0012"
+        items = connection.execute(text("SELECT * FROM items ORDER BY id")).mappings().all()
+        assert [row["moderation_status"] for row in items] == ["active", "active"]
+        assert [{k: v for k, v in row.items() if k != "moderation_status"} for row in items] == [dict(r) for r in before["items"]]
+        for table in ("colleges", "users", "claims", "admin_audit_events"):
+            assert connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all() == before[table]
+        assert connection.execute(text("SELECT COUNT(*) FROM listing_reports")).scalar_one() == 0
+        fks = {fk["name"]: fk for fk in inspect(connection).get_foreign_keys("listing_reports")}
+        for name, columns in (("fk_listing_reports_item_same_college", ["item_id", "college_id"]),
+                              ("fk_listing_reports_reporter_same_college", ["reporter_id", "college_id"]),
+                              ("fk_listing_reports_resolver_same_college", ["resolved_by_id", "college_id"])):
+            assert fks[name]["constrained_columns"] == columns and fks[name]["referred_columns"] == ["id", "college_id"]
+        indexes = {ix["name"]: ix for ix in inspect(connection).get_indexes("listing_reports")}
+        assert indexes["ix_listing_reports_college_status_id"]["column_names"] == ["college_id", "status", "id"]
+        assert indexes["uq_listing_reports_one_open"]["unique"]
+        assert "ck_items_moderation_status" in {c["name"] for c in inspect(connection).get_check_constraints("items")}
+        triggers = set(connection.execute(text("SELECT name FROM sqlite_master WHERE type = 'trigger'")).scalars())
+        assert triggers == {"admin_audit_events_no_update", "admin_audit_events_no_delete"}
+
+        connection.execute(text("PRAGMA foreign_keys=ON"))
+        connection.execute(text("UPDATE items SET moderation_status = 'hidden' WHERE id = 2"))
+        with pytest.raises(Exception):
+            with connection.begin_nested():
+                connection.execute(text("UPDATE items SET moderation_status = 'deleted' WHERE id = 2"))
+        connection.execute(text(REPORT_INSERT), {"college": 1, "item": 1, "reporter": 2, "reason": "spam", "status": "open",
+                                                 "resolver": None, "at": None})
+        connection.execute(text(REPORT_INSERT), {"college": 1, "item": 1, "reporter": 2, "reason": "spam", "status": "dismissed",
+                                                 "resolver": 1, "at": "2025-01-02"})
+        for bad in ({"college": 1, "item": 1, "reporter": 2, "reason": "spam", "status": "open", "resolver": None, "at": None},
+                    {"college": 1, "item": 1, "reporter": 2, "reason": "rude", "status": "open", "resolver": None, "at": None},
+                    {"college": 1, "item": 1, "reporter": 2, "reason": "other", "status": "closed", "resolver": 1, "at": "x"},
+                    {"college": 1, "item": 1, "reporter": 2, "reason": "other", "status": "resolved", "resolver": None, "at": None},
+                    {"college": 1, "item": 1, "reporter": 2, "reason": "other", "status": "open", "resolver": 1, "at": None},
+                    {"college": 1, "item": 1, "reporter": 99, "reason": "other", "status": "open", "resolver": None, "at": None}):
+            with pytest.raises(Exception):
+                with connection.begin_nested():
+                    connection.execute(text(REPORT_INSERT), bad)
+        for action, target in (("listing.report", "listing_report"), ("listing.hide", "item"), ("listing.restore", "item"),
+                               ("listing.report_resolve", "listing_report"), ("listing.report_dismiss", "listing_report")):
+            connection.execute(text(AUDIT_INSERT), {"college": 1, "actor_type": "user", "actor": 1, "action": action,
+                                                    "target_type": target})
+        with pytest.raises(Exception, match="append-only"):
+            with connection.begin_nested():
+                connection.execute(text("DELETE FROM admin_audit_events"))
+    engine.dispose()
+
+
+def test_0012_downgrade_refuses_to_lose_moderation_state_or_history(tmp_path, monkeypatch):
+    database_url, config, _ = _moderation_0012_db(tmp_path, monkeypatch, "moderation-refuse.db")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE items SET moderation_status = 'hidden' WHERE id = 2"))
+    engine.dispose()
+    with pytest.raises(RuntimeError, match="1 hidden listing"):
+        command.downgrade(config, "20261006_0011")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE items SET moderation_status = 'active' WHERE id = 2"))
+        connection.execute(text(REPORT_INSERT), {"college": 1, "item": 1, "reporter": 2, "reason": "spam", "status": "open",
+                                                 "resolver": None, "at": None})
+    engine.dispose()
+    with pytest.raises(RuntimeError, match="1 listing report"):
+        command.downgrade(config, "20261006_0011")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261007_0012"
+        assert connection.execute(text("SELECT COUNT(*) FROM listing_reports")).scalar_one() == 1
+    engine.dispose()
+
+
+def test_0012_downgrade_and_reapply(tmp_path, monkeypatch):
+    database_url, config, before = _moderation_0012_db(tmp_path, monkeypatch, "moderation-roundtrip.db")
+    command.downgrade(config, "20261006_0011")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261006_0011"
+        assert "listing_reports" not in inspect(connection).get_table_names()
+        assert "moderation_status" not in {c["name"] for c in inspect(connection).get_columns("items")}
+        for table, rows in before.items():
+            assert connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all() == rows
+        triggers = set(connection.execute(text("SELECT name FROM sqlite_master WHERE type = 'trigger'")).scalars())
+        assert triggers == {"admin_audit_events_no_update", "admin_audit_events_no_delete"}
+        with pytest.raises(Exception):  # the 0011 allow-list is back
+            with connection.begin_nested():
+                connection.execute(text(AUDIT_INSERT), {"college": 1, "actor_type": "user", "actor": 1,
+                                                        "action": "listing.hide", "target_type": "item"})
+    engine.dispose()
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261007_0012"
+        assert connection.execute(text("SELECT COUNT(*) FROM items WHERE moderation_status = 'active'")).scalar_one() == 2
     engine.dispose()

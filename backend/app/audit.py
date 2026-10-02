@@ -14,25 +14,33 @@ from typing import Literal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import AUDIT_ACTIONS, AUDIT_ACTOR_TYPES, AdminAuditEvent, User
+from app.models import AUDIT_ACTIONS, AUDIT_ACTOR_TYPES, REPORT_REASONS, AdminAuditEvent, User
 
 AuditAction = Literal["claim.approve", "claim.reject", "claim.auto_reject", "admin.grant", "admin.revoke", "admin.auto_grant",
-                      "user.suspend", "user.reactivate"]
-AuditTargetType = Literal["claim", "user"]
+                      "user.suspend", "user.reactivate",
+                      "listing.report", "listing.hide", "listing.restore", "listing.report_resolve", "listing.report_dismiss"]
+AuditTargetType = Literal["claim", "user", "item", "listing_report"]
 ActorType = Literal["user", "cli", "system"]
 
 TARGET_TYPE_FOR = {
     "claim.approve": "claim", "claim.reject": "claim", "claim.auto_reject": "claim",
     "admin.grant": "user", "admin.revoke": "user", "admin.auto_grant": "user",
     "user.suspend": "user", "user.reactivate": "user",
+    "listing.report": "listing_report", "listing.report_resolve": "listing_report", "listing.report_dismiss": "listing_report",
+    "listing.hide": "item", "listing.restore": "item",
 }
 assert set(TARGET_TYPE_FOR) == set(AUDIT_ACTIONS)
 
 CLAIM_STATUSES = {"pending", "approved", "rejected"}
 ACCOUNT_STATUSES = {"active", "suspended"}
+LISTING_STATUSES = {"active", "hidden"}
+REPORT_STATUSES = {"open", "resolved", "dismissed"}
+ALL_STATUSES = CLAIM_STATUSES | ACCOUNT_STATUSES | LISTING_STATUSES | REPORT_STATUSES
 DETAIL_RULES: dict[str, object] = {
-    "previous_status": CLAIM_STATUSES | ACCOUNT_STATUSES,
-    "new_status": CLAIM_STATUSES | ACCOUNT_STATUSES,
+    "previous_status": ALL_STATUSES,
+    "new_status": ALL_STATUSES,
+    "reason": set(REPORT_REASONS),
+    "report_id": int,
     "actor_role": {"admin"},
     "review": {"explicit", "automatic"},
     "reviewer_role": {"owner", "admin"},

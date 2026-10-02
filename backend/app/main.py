@@ -1,6 +1,7 @@
 from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,14 +11,16 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.ai import get_image_provider, sanitize_uploaded_image
 from app.config import settings
 from app.db import Base, engine, get_db
 from app.matching import matches_for
-from app.models import Claim, ClaimStatus, College, Item, ItemStatus, MembershipPolicy, User, UserStatus
-from app.schemas import (AdminAuditEventOut, AdminUserOut, AdminUserStatusIn, ClaimCreate, ClaimOut, ClaimQuestionOut, ClaimReceipt, ClaimReview, CollegePublic, CollegeStats,
+from app.models import (Claim, ClaimStatus, College, Item, ItemStatus, ListingReport, MembershipPolicy, ModerationStatus, User,
+                        UserStatus)
+from app.schemas import (AdminAuditEventOut, AdminListingReportOut, AdminUserOut, AdminUserStatusIn, ClaimCreate,
+                         ListingModerationIn, ListingReportIn, ListingReportReceipt, ListingReportReviewIn, ModeratedItemOut, ClaimOut, ClaimQuestionOut, ClaimReceipt, ClaimReview, CollegePublic, CollegeStats,
                          DashboardOut, ImageAnalysisOut, ItemCreate, ItemOut, LoginIn, MatchOut, NotificationOut, ReadAllIn, ReadAllOut,
                          RegisterIn, TokenOut, UnreadCountOut, UserOut, VerificationConfirmIn, VerificationConfirmOut,
                          VerificationSendOut)
@@ -26,8 +29,9 @@ from app.vision import ImageIntelligenceService
 from app.vision import store as vision_store
 from app.security import create_token, hash_password, hash_verification_answer, verify_password, verify_verification_answer
 from app.tenancy import (ACCOUNT_SUSPENDED, CODE_POLICIES, DOMAIN_POLICIES, claims_in_college, college_admin, current_member,
-                         ensure_same_college, get_claim_for_user, get_item_for_user, get_user_for_admin, items_in_college,
-                         membership_allowed, registration_open, users_in_college, verified_member)
+                         ensure_same_college, get_claim_for_user, get_item_for_user, get_listing_report_for_admin,
+                         get_user_for_admin, get_visible_item_for_user, items_in_college, membership_allowed,
+                         registration_open, users_in_college, verified_member, visible_items_in_college)
 
 Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="Campus Lost & Found AI", version="1.0.0", description="Campus item recovery with explainable multimodal matching.")
@@ -172,7 +176,7 @@ def confirm_verification_email(payload: VerificationConfirmIn, db: Session = Dep
 @app.get("/api/items", response_model=list[ItemOut])
 def list_items(status: str | None = None, category: str | None = None, q: str | None = Query(None, max_length=100),
                db: Session = Depends(get_db), user: User = Depends(verified_member)):
-    query = items_in_college(user).order_by(Item.created_at.desc())
+    query = visible_items_in_college(user).order_by(Item.created_at.desc())  # hidden: only the owner's own
     if q and q.strip():
         query = query.where(*vision_store.search_condition(q))
     if status:
@@ -184,13 +188,14 @@ def list_items(status: str | None = None, category: str | None = None, q: str | 
 
 @app.get("/api/items/{item_id}", response_model=ItemOut)
 def get_item(item_id: int, db: Session = Depends(get_db), user: User = Depends(verified_member)):
-    return get_item_for_user(db, item_id, user)
+    return get_visible_item_for_user(db, item_id, user)
 
 
 @app.get("/api/stats", response_model=CollegeStats)
 def college_stats(db: Session = Depends(get_db), user: User = Depends(verified_member)):
     def count(*conditions):
-        return db.scalar(select(func.count(Item.id)).where(Item.college_id == user.college_id, *conditions)) or 0
+        return db.scalar(select(func.count(Item.id)).where(
+            Item.college_id == user.college_id, Item.moderation_status == ModerationStatus.active.value, *conditions)) or 0
     return {"reports": count(), "open_lost": count(Item.status == ItemStatus.lost),
             "open_found": count(Item.status == ItemStatus.found), "returned": count(Item.status == ItemStatus.resolved)}
 
@@ -227,7 +232,7 @@ def create_item(payload: ItemCreate, db: Session = Depends(get_db), user: User =
 @app.post("/api/items/{item_id}/image", response_model=ItemOut)
 async def upload_image(item_id: int, background_tasks: BackgroundTasks, image: UploadFile = File(...),
                        db: Session = Depends(get_db), user: User = Depends(verified_member)):
-    item = get_item_for_user(db, item_id, user)
+    item = get_visible_item_for_user(db, item_id, user)
     if item.owner_id != user.id and not user.is_admin: raise HTTPException(403, "Only the report owner can add its photo")
     if image.content_type not in {"image/jpeg", "image/png", "image/webp"}: raise HTTPException(415, "Upload a JPG, PNG, or WebP image")
     content = await image.read(8 * 1024 * 1024 + 1)
@@ -267,7 +272,7 @@ async def upload_image(item_id: int, background_tasks: BackgroundTasks, image: U
 @app.get("/api/items/{item_id}/image-analysis", response_model=ImageAnalysisOut)
 def get_image_analysis(item_id: int, db: Session = Depends(get_db), user: User = Depends(verified_member)):
     """Owner or college admin only. Safe fields only: no raw OCR text, identifier values or hashes."""
-    item = get_item_for_user(db, item_id, user)
+    item = get_visible_item_for_user(db, item_id, user)
     if item.owner_id != user.id and not user.is_admin:
         raise HTTPException(403, "Only the report owner or a college admin can see the photo analysis")
     return vision_store.safe_view(item, vision_store.current_analysis(db, item))
@@ -275,7 +280,7 @@ def get_image_analysis(item_id: int, db: Session = Depends(get_db), user: User =
 
 @app.get("/api/items/{item_id}/matches", response_model=list[MatchOut])
 def get_matches(item_id: int, db: Session = Depends(get_db), user: User = Depends(verified_member)):
-    item = get_item_for_user(db, item_id, user)
+    item = get_visible_item_for_user(db, item_id, user)  # a hidden listing has no matches (see matching)
     matches = matches_for(db, item)
     # Final defensive check: drop anything that is not in the requesting user's college.
     safe = [match for match in matches if match["item"].college_id == user.college_id == item.college_id]
@@ -284,8 +289,9 @@ def get_matches(item_id: int, db: Session = Depends(get_db), user: User = Depend
 
 @app.get("/api/items/{item_id}/claim-question", response_model=ClaimQuestionOut)
 def get_claim_question(item_id: int, db: Session = Depends(get_db), user: User = Depends(verified_member)):
-    item = get_item_for_user(db, item_id, user)
-    if item.status != ItemStatus.found: raise HTTPException(409, "This report is not open for claims")
+    item = get_visible_item_for_user(db, item_id, user)
+    if item.status != ItemStatus.found or item.moderation_status != ModerationStatus.active.value:
+        raise HTTPException(409, "This report is not open for claims")
     if item.owner_id == user.id: raise HTTPException(403, "You cannot claim your own report")
     return {"question": item.verification_question, "required": bool(item.verification_question and item.verification_answer_hash)}
 
@@ -293,9 +299,11 @@ def get_claim_question(item_id: int, db: Session = Depends(get_db), user: User =
 @app.post("/api/items/{item_id}/claims", response_model=ClaimReceipt, status_code=201)
 def create_claim(item_id: int, payload: ClaimCreate, db: Session = Depends(get_db), user: User = Depends(verified_member)):
     # Lock the found item before checking claims so concurrent submissions serialize on PostgreSQL.
-    item = get_item_for_user(db, item_id, user, for_update=True)
+    item = get_visible_item_for_user(db, item_id, user, for_update=True)
     if item.owner_id == user.id: raise HTTPException(409, "You cannot claim your own report")
-    if item.status != ItemStatus.found: raise HTTPException(409, "This report is not open for claims")
+    # A hidden listing takes no NEW claims; its existing claims are kept and can still be reviewed.
+    if item.status != ItemStatus.found or item.moderation_status != ModerationStatus.active.value:
+        raise HTTPException(409, "This report is not open for claims")
     active = db.scalar(select(Claim.id).where(Claim.item_id == item.id, Claim.claimant_id == user.id, Claim.status == ClaimStatus.pending))
     if active: raise HTTPException(409, "You already have an active claim for this report")
 
@@ -329,6 +337,29 @@ def create_claim(item_id: int, payload: ClaimCreate, db: Session = Depends(get_d
         raise HTTPException(409, "You already have an active claim for this report")
     db.refresh(claim)
     return claim
+
+
+@app.post("/api/items/{item_id}/reports", response_model=ListingReportReceipt, status_code=201)
+def report_listing(item_id: int, payload: ListingReportIn, db: Session = Depends(get_db), user: User = Depends(verified_member)):
+    """Report a listing to the college's admins. The reporter learns only that the report was received."""
+    item = get_visible_item_for_user(db, item_id, user)  # same college only; hidden listings are 404 to others
+    if item.owner_id == user.id: raise HTTPException(409, "You cannot report your own listing")
+    duplicate = db.scalar(select(ListingReport.id).where(
+        ListingReport.item_id == item.id, ListingReport.reporter_id == user.id, ListingReport.reason == payload.reason,
+        ListingReport.status == "open"))
+    if duplicate: raise HTTPException(409, "You have already reported this listing for that reason")
+    report = ListingReport(college_id=user.college_id, item_id=item.id, reporter_id=user.id, reason=payload.reason,
+                           details=payload.details, status="open")
+    db.add(report)
+    try:
+        db.flush()
+        audit.record_event(db, action="listing.report", college_id=user.college_id, target_id=report.id, actor=user,
+                           details={"item_id": item.id, "reason": payload.reason})
+        db.commit()
+    except IntegrityError:  # a concurrent duplicate won the race for the open-report index
+        db.rollback()
+        raise HTTPException(409, "You have already reported this listing for that reason")
+    return {"received": True}
 
 
 @app.get("/api/claims", response_model=list[ClaimOut])
@@ -462,6 +493,79 @@ def admin_set_user_status(user_id: int, payload: AdminUserStatusIn, db: Session 
     db.commit()
     db.refresh(target)
     return target
+
+
+# --- listing moderation ----------------------------------------------------------------------
+# Members report listings; the college's admins review reports and hide/restore listings. Hiding keeps the
+# listing, its photo, analysis, embeddings and claims; it only leaves discovery and matching (owner and admins can
+# still open it). Resolving or dismissing a report never hides or restores anything by itself. Moderation sends no
+# notifications yet: there is no suitable event type, and the audit log is the record. No rate limiting beyond the
+# one-open-report-per-listing-and-reason rule (see the user-management note above).
+MODERATION_MAX_PAGE = 100
+
+
+@app.get("/api/admin/moderation/reports", response_model=list[AdminListingReportOut])
+def admin_list_reports(status: Literal["open", "resolved", "dismissed"] = "open", limit: int = Query(50, ge=1),
+                       before_id: int | None = Query(None, ge=1), db: Session = Depends(get_db),
+                       admin: User = Depends(college_admin)):
+    """Newest first (id descending); page with before_id. Always the admin's own college."""
+    query = (select(ListingReport).where(ListingReport.college_id == admin.college_id, ListingReport.status == status)
+             .options(selectinload(ListingReport.item)))
+    if before_id is not None:
+        query = query.where(ListingReport.id < before_id)
+    return db.scalars(query.order_by(ListingReport.id.desc()).limit(min(limit, MODERATION_MAX_PAGE))).all()
+
+
+@app.get("/api/admin/moderation/reports/{report_id}", response_model=AdminListingReportOut)
+def admin_get_report(report_id: int, db: Session = Depends(get_db), admin: User = Depends(college_admin)):
+    return get_listing_report_for_admin(db, report_id, admin)  # 404 outside the admin's college
+
+
+@app.patch("/api/admin/moderation/reports/{report_id}", response_model=AdminListingReportOut)
+def admin_review_report(report_id: int, payload: ListingReportReviewIn, db: Session = Depends(get_db),
+                        admin: User = Depends(college_admin)):
+    """Resolve or dismiss an open report. Repeating its current status is a no-op; closed reports stay closed.
+
+    This never hides or restores the listing: that is a separate decision (PATCH /api/admin/moderation/items/{id}).
+    """
+    report = get_listing_report_for_admin(db, report_id, admin, for_update=True)
+    if report.status == payload.status:
+        return report
+    if report.status != "open":
+        raise HTTPException(409, "This report has already been closed")
+    report.status = payload.status
+    report.resolved_by_id = admin.id
+    report.resolved_at = datetime.now(timezone.utc)
+    audit.record_event(db, action="listing.report_resolve" if payload.status == "resolved" else "listing.report_dismiss",
+                       college_id=admin.college_id, target_id=report.id, actor=admin,
+                       details={"previous_status": "open", "new_status": payload.status, "item_id": report.item_id,
+                                "actor_role": "admin"})
+    db.commit()
+    db.refresh(report)
+    return report
+
+
+@app.patch("/api/admin/moderation/items/{item_id}", response_model=ModeratedItemOut)
+def admin_moderate_item(item_id: int, payload: ListingModerationIn, db: Session = Depends(get_db),
+                        admin: User = Depends(college_admin)):
+    """Hide or restore a listing. Repeating its current status is a no-op (no audit event)."""
+    item = get_item_for_user(db, item_id, admin, for_update=True)  # 404 outside the admin's college
+    if payload.report_id is not None:
+        report = get_listing_report_for_admin(db, payload.report_id, admin)
+        if report.item_id != item.id:
+            raise HTTPException(422, "That report is about a different listing")
+    previous = item.moderation_status
+    if payload.status == previous:
+        return item
+    item.moderation_status = payload.status
+    details = {"previous_status": previous, "new_status": payload.status, "actor_role": "admin"}
+    if payload.report_id is not None:
+        details["report_id"] = payload.report_id
+    audit.record_event(db, action="listing.hide" if payload.status == ModerationStatus.hidden.value else "listing.restore",
+                       college_id=admin.college_id, target_id=item.id, actor=admin, details=details)
+    db.commit()
+    db.refresh(item)
+    return item
 
 
 @app.get("/api/notifications", response_model=list[NotificationOut])

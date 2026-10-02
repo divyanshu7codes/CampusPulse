@@ -46,6 +46,16 @@ class ClaimStatus(str, Enum):
     rejected = "rejected"
 
 
+class ModerationStatus(str, Enum):
+    """Listing visibility set by college admins (separate from the lost/found/resolved lifecycle).
+
+    hidden: kept intact (photo, analysis, embeddings, claims) but left out of discovery and matching;
+    only the owner and the college's admins can still open it.
+    """
+    active = "active"
+    hidden = "hidden"
+
+
 class MembershipPolicy(str, Enum):
     """How a new account proves it belongs to a college (no email verification yet)."""
     closed = "closed"
@@ -114,6 +124,7 @@ class Item(Base):
         UniqueConstraint("id", "college_id", name="uq_items_id_college_id"),
         ForeignKeyConstraint(["owner_id", "college_id"], ["users.id", "users.college_id"], name="fk_items_owner_same_college"),
         Index("ix_items_college_id_status", "college_id", "status"),
+        CheckConstraint("moderation_status IN ('active', 'hidden')", name="ck_items_moderation_status"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     college_id: Mapped[int] = mapped_column(ForeignKey("colleges.id", name="fk_items_college_id"), index=True)
@@ -135,6 +146,8 @@ class Item(Base):
     text_embedding_provider: Mapped[str | None] = mapped_column(String(160), nullable=True)
     verification_question: Mapped[str | None] = mapped_column(String(500), nullable=True)
     verification_answer_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    moderation_status: Mapped[str] = mapped_column(String(16), default=ModerationStatus.active.value,
+                                                   server_default=ModerationStatus.active.value)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     owner = relationship("User", foreign_keys=[owner_id])
 
@@ -273,9 +286,52 @@ class ItemImageAnalysis(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 
+REPORT_REASONS = ("spam", "duplicate", "inappropriate", "suspicious", "wrong_category", "personal_information", "other")
+REPORT_STATUSES = ("open", "dismissed", "resolved")
+OPEN_REPORT_CONDITION = "status = 'open'"
+
+
+class ListingReport(Base):
+    """A member's report that a listing breaks campus rules. Reviewed only by the listing's college admins.
+
+    Reporter, listing and resolving admin are all tied to the report's college by composite foreign keys.
+    A member can have one open report per listing and reason (partial unique index).
+    """
+    __tablename__ = "listing_reports"
+    __table_args__ = (
+        ForeignKeyConstraint(["item_id", "college_id"], ["items.id", "items.college_id"],
+                             name="fk_listing_reports_item_same_college"),
+        ForeignKeyConstraint(["reporter_id", "college_id"], ["users.id", "users.college_id"],
+                             name="fk_listing_reports_reporter_same_college"),
+        ForeignKeyConstraint(["resolved_by_id", "college_id"], ["users.id", "users.college_id"],
+                             name="fk_listing_reports_resolver_same_college"),
+        CheckConstraint(f"reason IN ({', '.join(repr(r) for r in REPORT_REASONS)})", name="ck_listing_reports_reason"),
+        CheckConstraint(f"status IN ({', '.join(repr(s) for s in REPORT_STATUSES)})", name="ck_listing_reports_status"),
+        CheckConstraint("(status = 'open' AND resolved_by_id IS NULL AND resolved_at IS NULL) OR "
+                        "(status <> 'open' AND resolved_by_id IS NOT NULL AND resolved_at IS NOT NULL)",
+                        name="ck_listing_reports_resolution"),
+        Index("ix_listing_reports_college_status_id", "college_id", "status", "id"),
+        Index("ix_listing_reports_item_id", "item_id"),
+        Index("uq_listing_reports_one_open", "item_id", "reporter_id", "reason", unique=True,
+              postgresql_where=text(OPEN_REPORT_CONDITION), sqlite_where=text(OPEN_REPORT_CONDITION)),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    college_id: Mapped[int] = mapped_column(ForeignKey("colleges.id", name="fk_listing_reports_college_id"))
+    item_id: Mapped[int] = mapped_column(Integer)
+    reporter_id: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(String(32))
+    details: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="open")
+    resolved_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    item = relationship("Item", foreign_keys=[item_id], primaryjoin="ListingReport.item_id == Item.id")
+
+
 AUDIT_ACTIONS = ("claim.approve", "claim.reject", "claim.auto_reject", "admin.grant", "admin.revoke", "admin.auto_grant",
-                 "user.suspend", "user.reactivate")
-AUDIT_TARGET_TYPES = ("claim", "user")
+                 "user.suspend", "user.reactivate",
+                 "listing.report", "listing.hide", "listing.restore", "listing.report_resolve", "listing.report_dismiss")
+AUDIT_TARGET_TYPES = ("claim", "user", "item", "listing_report")
 # user = a signed-in member (actor_id set); cli = the server-shell operator CLI; system = an automatic rule
 # (e.g. ADMIN_EMAIL after verification). cli/system rows have no actor_id: no placeholder account exists.
 AUDIT_ACTOR_TYPES = ("user", "cli", "system")
@@ -317,7 +373,7 @@ class AdminAuditEvent(Base):
 
 
 AUDIT_APPEND_ONLY_MESSAGE = "admin_audit_events is append-only"
-# Migrations 20261005_0010/20261006_0011 hold frozen copies, so create_all (tests) and Alembic build the same guards.
+# Migrations 20261005_0010 to 20261007_0012 hold frozen copies, so create_all (tests) and Alembic build the same guards.
 AUDIT_TRIGGER_DDL = {
     "sqlite": [
         f"CREATE TRIGGER admin_audit_events_no_update BEFORE UPDATE ON admin_audit_events "

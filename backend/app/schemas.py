@@ -94,6 +94,8 @@ class ItemOut(BaseModel):
     occurred_at: datetime
     image_path: str | None
     image_metadata: dict
+    # "hidden" is only ever seen by the listing's owner and the college's admins.
+    moderation_status: Literal["active", "hidden"] = "active"
     created_at: datetime
 
 
@@ -266,6 +268,65 @@ class AdminUserStatusIn(BaseModel):
     """Only the account status can be changed here: never email, password, college or admin role."""
     model_config = ConfigDict(extra="forbid")
     status: Literal["active", "suspended"]
+
+
+ReportReason = Literal["spam", "duplicate", "inappropriate", "suspicious", "wrong_category", "personal_information", "other"]
+
+
+class ListingReportIn(BaseModel):
+    """A member's report about a listing. Only these two fields are accepted (no college, no free-form JSON)."""
+    model_config = ConfigDict(extra="forbid")
+    reason: ReportReason
+    details: str | None = Field(default=None, max_length=500)
+
+    @field_validator("details")
+    @classmethod
+    def trim_details(cls, value):
+        value = " ".join(value.split()) if value else ""  # collapse whitespace/newlines; empty means none
+        return value or None
+
+
+class ListingReportReceipt(BaseModel):
+    """All a reporter is told: the report was received. No moderation decisions or other reports."""
+    received: bool = True
+
+
+class ModeratedItemOut(BaseModel):
+    """The listing as moderators see it in a report: no photo analysis, verification data or claims."""
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    owner_id: int
+    status: str
+    moderation_status: Literal["active", "hidden"]
+    title: str
+    category: str
+    created_at: datetime
+
+
+class AdminListingReportOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    item_id: int
+    reporter_id: int
+    reason: ReportReason
+    details: str | None
+    status: Literal["open", "resolved", "dismissed"]
+    resolved_by_id: int | None
+    resolved_at: datetime | None
+    created_at: datetime
+    item: ModeratedItemOut
+
+
+class ListingModerationIn(BaseModel):
+    """Hide or restore a listing. report_id optionally records which open report prompted it."""
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["active", "hidden"]
+    report_id: int | None = Field(default=None, ge=1)
+
+
+class ListingReportReviewIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["resolved", "dismissed"]
 
 
 class UnreadCountOut(BaseModel):
