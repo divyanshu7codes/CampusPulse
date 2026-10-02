@@ -102,12 +102,22 @@
 .dropzone.field-invalid { border-color: var(--danger-700); }
 .dropzone-title { font-weight: 700; color: var(--ink-900); margin-top: var(--s-1); }
 .dropzone-sub { font-size: var(--text-sm); color: var(--text-muted); }
-.dropzone + .field-hint, .dropzone + .field-error { margin-top: var(--s-2); }
+.dropzone + .field-hint, .dropzone + .field-error, .photo-picker > .field-hint, .photo-picker > .field-error, .dropzone-filled + .field-error { margin-top: var(--s-2); }
+/* Touch screens show these two buttons instead of the drop zone (mobile.css). */
+.photo-actions { display: none; }
+.photo-action { position: relative; }
+.photo-action:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; }
+.photo-processing { display: flex; align-items: center; gap: var(--s-2); margin-top: var(--s-3); font-size: var(--text-sm); font-weight: 600; color: var(--ink-700); }
 .dropzone-filled { display: flex; align-items: center; gap: var(--s-4); padding: var(--s-3); border-style: solid; cursor: default; text-align: left; justify-items: stretch; }
 .dropzone-filled img { width: 88px; height: 88px; object-fit: cover; border-radius: var(--r-md); }
 .dropzone-file { flex: 1; min-width: 0; display: grid; }
 .dropzone-file b { color: var(--ink-900); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dropzone-file span { font-size: var(--text-sm); color: var(--text-muted); }
+/* Small screens: the preview spans the card, with its details and the remove button below it. */
+@media (max-width: 480px) {
+  .dropzone-filled { flex-wrap: wrap; }
+  .dropzone-filled img { width: 100%; height: auto; max-height: 240px; object-fit: contain; background: var(--sage-50); }
+}
 
 /* ===== Claims ======================================================== */
 .claim-start { display: grid; gap: var(--s-2); margin-top: var(--s-2); }

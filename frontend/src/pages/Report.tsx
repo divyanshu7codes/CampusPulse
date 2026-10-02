@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from 'react'
 import { Lightbulb, Lock, LogIn, PackageOpen, Search } from 'lucide-react'
-import { api } from '../api'
+import { api, Item } from '../api'
 import { LocationPicker, Coordinates } from '../components/items/LocationPicker'
 import { PhotoDropzone } from '../components/items/PhotoDropzone'
 import { Button, LinkButton } from '../components/ui/Button'
@@ -73,6 +73,10 @@ export default function Report({ kind }: { kind: Kind }) {
   const [formError, setFormError] = useState('')
   const [busy, setBusy] = useState(false)
   const alertRef = useRef<HTMLDivElement>(null)
+  // Set when the report was created but its photo upload failed: retrying uploads to this report only.
+  const [posted, setPosted] = useState<Item | null>(null)
+  const [photoError, setPhotoError] = useState('')
+  const photoAlertRef = useRef<HTMLDivElement>(null)
 
   if (!user) {
     if (sessionLoading) return <div className="container page"><LoadingBlock label="Checking your session" /></div>
@@ -111,8 +115,32 @@ export default function Report({ kind }: { kind: Kind }) {
     return next
   }
 
+  const finish = async (item: Item, photoFailed: boolean) => {
+    rememberItem(item)
+    await refresh()
+    navigate(`/items/${item.id}?created=1${photoFailed ? '&photo=failed' : ''}`)
+  }
+
+  /** One upload attempt for the already-created report (never re-creates it, never retries on its own). */
+  const retryPhoto = async (item: Item) => {
+    if (!image) { await finish(item, true); return }
+    setBusy(true)
+    setPhotoError('')
+    try {
+      const saved = await api.upload(item.id, image)
+      notify('Photo added. We are looking for a match.', 'success')
+      await finish(saved, false)
+    } catch (error: any) {
+      setPhotoError(error?.message || 'The photo could not be uploaded.')
+      requestAnimationFrame(() => photoAlertRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (posted) { await retryPhoto(posted); return }
     const found = validate()
     setErrors(found)
     setFormError('')
@@ -139,14 +167,21 @@ export default function Report({ kind }: { kind: Kind }) {
         occurred_at: new Date(occurredAt).toISOString(),
       })
       let saved = item
-      let photoError = ''
       if (image) {
-        try { saved = await api.upload(item.id, image) } catch (error: any) { photoError = error?.message || 'The photo could not be processed' }
+        try {
+          saved = await api.upload(item.id, image)
+        } catch (error: any) {
+          // The report exists; keep the photo and offer a retry or continuing without it (no navigation).
+          rememberItem(item)
+          setPosted(item)
+          setPhotoError(error?.message || 'The photo could not be uploaded.')
+          notify('Report saved, but the photo didn’t upload.', 'error')
+          requestAnimationFrame(() => photoAlertRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }))
+          return
+        }
       }
-      rememberItem(saved)
-      await refresh()
-      notify(photoError ? 'Report saved, but the photo could not be uploaded: ' + photoError : 'Report posted. We are looking for a match.', photoError ? 'error' : 'success')
-      navigate(`/items/${item.id}?created=1${photoError ? '&photo=failed' : ''}`)
+      notify('Report posted. We are looking for a match.', 'success')
+      await finish(saved, false)
     } catch (err: any) {
       const message = err?.message || 'The report could not be posted.'
       setFormError(message)
@@ -161,8 +196,8 @@ export default function Report({ kind }: { kind: Kind }) {
     <div className="container page">
       <div className="report-head">
         <div className="segmented segmented-lg" role="group" aria-label="Report type">
-          <button type="button" aria-pressed={kind === 'lost'} onClick={() => navigate('/report/lost', { replace: true })}><Search size={16} aria-hidden="true" />I lost something</button>
-          <button type="button" aria-pressed={kind === 'found'} onClick={() => navigate('/report/found', { replace: true })}><PackageOpen size={16} aria-hidden="true" />I found something</button>
+          <button type="button" aria-pressed={kind === 'lost'} disabled={Boolean(posted)} onClick={() => navigate('/report/lost', { replace: true })}><Search size={16} aria-hidden="true" />I lost something</button>
+          <button type="button" aria-pressed={kind === 'found'} disabled={Boolean(posted)} onClick={() => navigate('/report/found', { replace: true })}><PackageOpen size={16} aria-hidden="true" />I found something</button>
         </div>
         <h1>{copy.title}</h1>
         <p>{copy.lede}</p>
@@ -176,7 +211,7 @@ export default function Report({ kind }: { kind: Kind }) {
             </div>
           )}
 
-          <fieldset className="form-section">
+          <fieldset className="form-section" disabled={Boolean(posted)}>
             <legend>The item</legend>
             <TextField label={copy.itemLabel} placeholder={copy.itemPlaceholder} value={title} onChange={e => setTitle(e.target.value)} error={errors.title} maxLength={160} required />
             <SelectField label="Category" value={category} onChange={e => setCategory(e.target.value)}>
@@ -185,7 +220,7 @@ export default function Report({ kind }: { kind: Kind }) {
             <TextAreaField label="Description" optional placeholder={copy.descPlaceholder} value={description} onChange={e => setDescription(e.target.value)} rows={4} maxLength={2000} />
           </fieldset>
 
-          <fieldset className="form-section">
+          <fieldset className="form-section" disabled={Boolean(posted)}>
             <legend>Where and when</legend>
             <TextField label={copy.whereLabel} placeholder="e.g. Main library, ground floor" value={locationName} onChange={e => setLocationName(e.target.value)} error={errors.location_name} maxLength={160} required />
             <LocationPicker value={coords} onChange={setCoords} error={errors.coords} />
@@ -194,11 +229,18 @@ export default function Report({ kind }: { kind: Kind }) {
 
           <fieldset className="form-section">
             <legend>Photo</legend>
+            {posted && (
+              <div ref={photoAlertRef}>
+                <Alert tone="warning" title="Your report was posted, but the photo didn’t upload">
+                  {photoError} Retry the upload, choose a different photo, or continue without one.
+                </Alert>
+              </div>
+            )}
             <PhotoDropzone file={image} onChange={setImage} hint={copy.photoHint} />
           </fieldset>
 
           {kind === 'found' && (
-            <fieldset className="form-section">
+            <fieldset className="form-section" disabled={Boolean(posted)}>
               <legend><Lock size={16} aria-hidden="true" />Private question</legend>
               <p className="form-section-note">Optional, but recommended. Claimants must answer it before you review their claim. Set both fields or leave both blank.</p>
               <TextAreaField label="Question" optional placeholder="e.g. What sticker is on the back?" value={question} onChange={e => setQuestion(e.target.value)} error={errors.verification_question} rows={2} maxLength={500} />
@@ -207,8 +249,17 @@ export default function Report({ kind }: { kind: Kind }) {
           )}
 
           <div className="form-actions">
-            <Button type="submit" size="lg" loading={busy}>{busy ? 'Posting…' : copy.submit}</Button>
-            <Button variant="ghost" onClick={() => window.history.length > 1 ? window.history.back() : navigate('/browse')}>Cancel</Button>
+            {posted ? (
+              <>
+                <Button type="submit" size="lg" loading={busy}>{busy ? 'Uploading…' : image ? 'Retry photo upload' : 'Finish without a photo'}</Button>
+                <Button variant="ghost" disabled={busy} onClick={() => finish(posted, true)}>Continue without photo</Button>
+              </>
+            ) : (
+              <>
+                <Button type="submit" size="lg" loading={busy}>{busy ? 'Posting…' : copy.submit}</Button>
+                <Button variant="ghost" onClick={() => window.history.length > 1 ? window.history.back() : navigate('/browse')}>Cancel</Button>
+              </>
+            )}
           </div>
         </form>
 
