@@ -1,6 +1,6 @@
 /* ===== Base ========================================================== */
 *, *::before, *::after { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; scroll-padding-top: calc(var(--nav-h) + 16px); }
+html { -webkit-text-size-adjust: 100%; scroll-padding-top: calc(var(--nav-h) + var(--safe-top) + 16px); }
 @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
 body {
   margin: 0;
@@ -44,12 +44,13 @@ main:focus-visible { outline: none; }
   background: var(--brand); color: #fff; padding: var(--s-2) var(--s-4); border-radius: var(--r-md);
   font-weight: 600; text-decoration: none; transition: top var(--dur) var(--ease);
 }
-.skip-link:focus { top: var(--s-3); color: #fff; }
+.skip-link:focus { top: calc(var(--s-3) + var(--safe-top)); color: #fff; }
 
-.container { width: 100%; max-width: var(--container); margin-inline: auto; padding-inline: var(--s-6); }
-@media (max-width: 640px) { .container { padding-inline: var(--s-4); } }
+/* Side padding never shrinks below the safe area (landscape phones with a notch). */
+.container { width: 100%; max-width: var(--container); margin-inline: auto; padding-inline: max(var(--s-6), var(--safe-left)) max(var(--s-6), var(--safe-right)); }
+@media (max-width: 640px) { .container { padding-inline: max(var(--s-4), var(--safe-left)) max(var(--s-4), var(--safe-right)); } }
 
-.app { min-height: 100vh; display: flex; flex-direction: column; }
+.app { min-height: var(--viewport-h); display: flex; flex-direction: column; }
 .app > main { flex: 1; }
 
 .page { padding-block: var(--s-10) var(--s-20); }

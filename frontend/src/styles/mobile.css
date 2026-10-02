@@ -1,0 +1,49 @@
+/* ===== Touch devices (coarse pointers) ===============================
+ * Phones and tablets only; mouse/trackpad layouts are unchanged.
+ * - Form controls use 16px text, so iOS Safari does not zoom in on focus.
+ * - Interactive controls are at least --tap (44px) in their clickable dimension. Where a bigger box
+ *   would move the layout, the hit area grows instead (padding cancelled by negative margin, or a
+ *   stretched ::after inside an element that has no other controls).
+ */
+@media (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  select, textarea, .input { font-size: 16px; }
+
+  /* Buttons and icon buttons */
+  .btn-sm, .btn-md { height: var(--tap); }
+  .icon-button { width: var(--tap); height: var(--tap); }
+  .toast-close { width: var(--tap); height: var(--tap); margin: -6px -6px -6px 0; }
+  .input-with-action .input { padding-right: 52px; }
+  .input-with-action .icon-button { top: 0; right: 0; }
+
+  /* Navigation */
+  .brand { min-height: var(--tap); }
+  .nav-link { height: var(--tap); }
+  .avatar-trigger { min-height: var(--tap); }
+  .menu-item { min-height: var(--tap); }
+  a.pill { position: relative; }
+  a.pill::after { content: ''; position: absolute; inset: -10px 0; }
+
+  /* Filters, segmented controls, tabs, search */
+  .segmented button, .segmented-lg button { height: var(--tap); min-width: var(--tap); justify-content: center; }
+  .tabs button { min-height: var(--tap); }
+  .search-field input { height: var(--tap); }
+  .search-clear { width: var(--tap); height: var(--tap); right: 0; }
+  .select-compact .input { min-height: var(--tap); height: var(--tap); }
+
+  /* Standalone text links: taller hit area, same layout. */
+  .back-link, .claim-row-email, .claim-row-item a, .auth-switch a, .hero-sub a, .gate > a:last-child,
+  .coords-details summary { padding-block: 12px; margin-block: -12px; }
+  .back-link { margin-bottom: calc(var(--s-6) - 12px); }
+  .claim-row-item a { display: inline-block; }
+  .claim-row-main { row-gap: var(--s-6); } /* the email and item links' hit areas must not overlap */
+  /* Titles that truncate (overflow: hidden) get the whole row as their target instead. */
+  .match-card-head, .my-claim-head { position: relative; }
+  .match-card-title h4 a::after, .my-claim-head h3 a::after { content: ''; position: absolute; inset: 0; }
+  .footer-col { gap: 0; }
+  .footer-col a { display: inline-flex; align-items: center; min-height: var(--tap); min-width: var(--tap); }
+
+  /* Map controls */
+  .leaflet-touch .leaflet-bar a { width: var(--tap); height: var(--tap); line-height: var(--tap); }
+  .leaflet-container a.leaflet-popup-close-button { width: var(--tap); height: var(--tap); font: 22px/var(--tap) Tahoma, Verdana, sans-serif; }
+}

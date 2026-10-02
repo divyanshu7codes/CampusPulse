@@ -85,6 +85,22 @@
 
   --nav-h: 64px;
   --container: 1180px;
+
+  /* Device safe areas: non-zero only on notched/rounded screens (viewport-fit=cover, standalone apps). */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+
+  /* Full-height layouts: 100vh, upgraded below to the dynamic viewport (excludes mobile browser bars). */
+  --viewport-h: 100vh;
+
+  /* Minimum touch target for coarse pointers (see mobile.css). */
+  --tap: 44px;
+}
+
+@supports (height: 100dvh) {
+  :root { --viewport-h: 100dvh; }
 }
 
 @media (prefers-reduced-motion: reduce) {

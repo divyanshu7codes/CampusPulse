@@ -112,7 +112,7 @@
 
 .loading-block { display: flex; align-items: center; justify-content: center; gap: var(--s-3); padding: var(--s-16) 0; color: var(--text-muted); }
 
-.toast-region { position: fixed; bottom: var(--s-6); left: 50%; transform: translateX(-50%); z-index: 1500; width: min(480px, calc(100vw - 32px)); pointer-events: none; }
+.toast-region { position: fixed; bottom: calc(var(--s-6) + var(--safe-bottom)); left: 50%; transform: translateX(-50%); z-index: 1500; width: min(480px, calc(100vw - 32px)); pointer-events: none; }
 .toast {
   pointer-events: auto; display: flex; align-items: center; gap: var(--s-3); padding: var(--s-3) var(--s-3) var(--s-3) var(--s-4);
   border-radius: var(--r-lg); background: var(--forest-950); color: #eef3ec; box-shadow: var(--shadow-overlay); font-size: var(--text-sm);
@@ -127,8 +127,8 @@
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } }
 
 /* ===== Modal ========================================================= */
-.modal-backdrop { position: fixed; inset: 0; z-index: 1200; background: rgba(15, 42, 31, 0.45); display: grid; place-items: center; padding: var(--s-4); }
-.modal { width: 100%; max-height: calc(100vh - 32px); overflow: auto; background: var(--surface); border-radius: var(--r-lg); box-shadow: var(--shadow-overlay); padding: var(--s-6); }
+.modal-backdrop { position: fixed; inset: 0; z-index: 1200; background: rgba(15, 42, 31, 0.45); display: grid; place-items: center; padding: max(var(--s-4), var(--safe-top)) max(var(--s-4), var(--safe-right)) max(var(--s-4), var(--safe-bottom)) max(var(--s-4), var(--safe-left)); }
+.modal { width: 100%; max-height: calc(var(--viewport-h) - 32px - var(--safe-top) - var(--safe-bottom)); overflow: auto; overscroll-behavior: contain; background: var(--surface); border-radius: var(--r-lg); box-shadow: var(--shadow-overlay); padding: var(--s-6); }
 .modal-sm { max-width: 460px; }
 .modal-md { max-width: 640px; }
 .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s-4); }
