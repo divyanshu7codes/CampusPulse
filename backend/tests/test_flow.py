@@ -16,6 +16,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.config import settings
 from app.db import Base, get_db
+from app.email import MEMORY_OUTBOX
 from app.main import app
 from app.models import Claim, College, Item, ItemStatus, User
 from app.security import hash_join_code, verify_verification_answer
@@ -227,8 +228,14 @@ def test_admin_can_review_and_sees_claimant_contact(monkeypatch):
     monkeypatch.setattr(settings, "admin_email", "admin@campus.edu")
     owner_token, _ = register("Owner", "owner@campus.edu")
     claimant_token, claimant = register("Claimant", "claimant@campus.edu")
-    admin_token, admin = register("Admin", "admin@campus.edu")
-    assert admin["is_admin"] is True
+    MEMORY_OUTBOX.clear()
+    response = client.post("/api/auth/register", json={"name": "Admin", "email": "admin@campus.edu", "password": "safe-password-123",
+                                                       "college_id": 1, "join_code": TEST_JOIN_CODE})
+    admin_token, admin = response.json()["access_token"], response.json()["user"]
+    assert admin["is_admin"] is False  # ADMIN_EMAIL is granted only after the address is verified
+    token = MEMORY_OUTBOX[-1].text.split("/verify-email#token=")[1].split()[0]
+    assert client.post("/api/auth/verify-email/confirm", json={"token": token}).json() == {"verified": True}
+    assert client.get("/api/auth/me", headers=auth(admin_token)).json()["is_admin"] is True
     item = found_item(owner_token)
     submitted = claim(item["id"], claimant_token)
 

@@ -17,11 +17,11 @@ from app.config import settings
 from app.db import Base, engine, get_db
 from app.matching import matches_for
 from app.models import Claim, ClaimStatus, College, Item, ItemStatus, MembershipPolicy, User
-from app.schemas import (ClaimCreate, ClaimOut, ClaimQuestionOut, ClaimReceipt, ClaimReview, CollegePublic, CollegeStats,
+from app.schemas import (AdminAuditEventOut, ClaimCreate, ClaimOut, ClaimQuestionOut, ClaimReceipt, ClaimReview, CollegePublic, CollegeStats,
                          DashboardOut, ImageAnalysisOut, ItemCreate, ItemOut, LoginIn, MatchOut, NotificationOut, ReadAllIn, ReadAllOut,
                          RegisterIn, TokenOut, UnreadCountOut, UserOut, VerificationConfirmIn, VerificationConfirmOut,
                          VerificationSendOut)
-from app import notifications, verification
+from app import audit, notifications, verification
 from app.vision import ImageIntelligenceService
 from app.vision import store as vision_store
 from app.security import create_token, hash_password, hash_verification_answer, verify_password, verify_verification_answer
@@ -105,8 +105,8 @@ def register(payload: RegisterIn, background_tasks: BackgroundTasks, db: Session
         raise HTTPException(403, "Your email domain or join code is not accepted for this college")
     if db.scalar(select(User).where(User.email == email)):
         raise HTTPException(409, "An account with this email already exists")
-    user = User(name=payload.name.strip(), email=email, password_hash=hash_password(payload.password), college_id=college.id,
-                is_admin=bool(settings.admin_email and email == settings.admin_email.lower()))
+    # Never an admin at registration: ADMIN_EMAIL is granted only once the address is verified (app.verification).
+    user = User(name=payload.name.strip(), email=email, password_hash=hash_password(payload.password), college_id=college.id)
     db.add(user)
     try:
         db.flush()
@@ -375,6 +375,14 @@ def review_claim(claim_id: int, payload: ClaimReview, db: Session = Depends(get_
         ).values(status=ClaimStatus.rejected, reviewed_by_id=user.id, reviewed_at=reviewed_at))
     if item.status == ItemStatus.resolved:
         vision_store.clear_text_evidence(db, item)  # recovered: drop OCR terms and identifier hashes
+    reviewer_role = "owner" if item.owner_id == user.id else "admin"
+    audit.record_event(db, action="claim.approve" if payload.status == "approved" else "claim.reject", college_id=user.college_id,
+                       target_id=claim.id, actor=user, details={"previous_status": "pending", "new_status": payload.status,
+                                                                "review": "explicit", "reviewer_role": reviewer_role, "item_id": item.id})
+    for sibling in auto_rejected:  # same transaction as the review
+        audit.record_event(db, action="claim.auto_reject", college_id=user.college_id, target_id=sibling.id, actor=user,
+                           details={"previous_status": "pending", "new_status": "rejected", "review": "automatic",
+                                    "reviewer_role": reviewer_role, "item_id": item.id, "approved_claim_id": claim.id})
     notifications.notify_claim_reviewed(db, claim, item, user, auto_rejected)  # same transaction as the review
     db.commit()
     db.refresh(claim)
@@ -395,6 +403,14 @@ def dashboard(db: Session = Depends(get_db), admin: User = Depends(college_admin
             "pending_claims": db.scalar(select(func.count(Claim.id)).where(
                 Claim.college_id == admin.college_id, Claim.status == ClaimStatus.pending)) or 0,
             "recent_reports": db.scalars(items_in_college(admin).order_by(Item.created_at.desc()).limit(8)).all()}
+
+
+@app.get("/api/admin/audit", response_model=list[AdminAuditEventOut])
+def admin_audit_log(limit: int = Query(50, ge=1), before_id: int | None = Query(None, ge=1),
+                    action: audit.AuditAction | None = None, target_type: audit.AuditTargetType | None = None,
+                    db: Session = Depends(get_db), admin: User = Depends(college_admin)):
+    """Read-only. Always the admin's own college: there is no college parameter to override it."""
+    return audit.list_events(db, admin, limit=limit, before_id=before_id, action=action, target_type=target_type)
 
 
 @app.get("/api/notifications", response_model=list[NotificationOut])

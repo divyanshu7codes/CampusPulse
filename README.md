@@ -60,7 +60,7 @@ The API reads a `.env` file from its working directory and standard environment 
 | `VITE_API_URL` | API origin embedded in frontend build | `http://localhost:8000` |
 | `AI_PROVIDER` | `offline`, compatibility alias `mock`, or `clip` | `offline` |
 | `CLIP_MODEL` | Compatible 512-dimensional local CLIP model | `openai/clip-vit-base-patch32` |
-| `ADMIN_EMAIL` | Account email granted admin role (admin of the college it registers into, only) | Empty unless configured |
+| `ADMIN_EMAIL` | Account email granted admin role once that address is verified (admin of the college it registers into, only; recorded as `admin.auto_grant` in the audit log) | Empty unless configured |
 | `OCR_BACKEND` | Photo text reading: `tesseract`, `none`, or `fake` (tests) | `tesseract` (installed in the API image; falls back to no text if missing) |
 | `OCR_TIMEOUT_SECONDS` | Per-photo Tesseract time limit | `20` |
 | `ATTRIBUTE_BACKEND` | Optional object/material labels: `none` or `clip` | `none`; `clip` via `docker-compose.clip.yml` |

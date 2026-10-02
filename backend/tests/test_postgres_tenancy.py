@@ -85,7 +85,7 @@ def test_postgres_0006_backfill_constraints_and_data_preservation(pg_url):
     command.upgrade(config, "head")
     engine = create_engine(pg_url)
     with engine.begin() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261004_0009"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261005_0010"
         assert connection.execute(text("SELECT slug, membership_policy FROM colleges")).all() == [("default", "closed")]
         for table in ("users", "items", "claims"):
             assert connection.execute(text(f"SELECT COUNT(*) FROM {table} WHERE college_id IS NULL")).scalar_one() == 0
@@ -537,3 +537,108 @@ def test_postgres_iterative_hnsw_finds_filtered_neighbours_and_evidence_candidat
         else:
             app.dependency_overrides[get_db] = previous
         engine.dispose()
+
+
+def test_postgres_admin_audit_log_is_append_only_scoped_and_reversible(pg_url, monkeypatch):
+    config = _alembic(pg_url)
+    command.upgrade(config, "head")
+    import re
+    from fastapi.testclient import TestClient
+    from sqlalchemy.exc import DBAPIError
+    from app.db import get_db
+    from app.email import MEMORY_OUTBOX
+    from app.main import app
+    from app.models import AdminAuditEvent, College, User
+    from app.security import hash_join_code
+
+    monkeypatch.setattr(settings, "admin_email", "root@alpha.example")
+    engine = create_engine(pg_url)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    with Session() as db:
+        db.add_all([College(slug="alpha", name="Alpha", membership_policy="email_domain", allowed_email_domains=["alpha.example"],
+                            center_latitude=28.6, center_longitude=77.2),
+                    College(slug="beta", name="Beta", membership_policy="join_code", allowed_email_domains=[],
+                            join_code_hash=hash_join_code("BETA-CODE"), center_latitude=28.6, center_longitude=77.2)])
+        db.commit()
+        ids = {c.slug: c.id for c in db.query(College).all()}
+
+    def override():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    previous = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override
+    client = TestClient(app)
+    MEMORY_OUTBOX.clear()
+
+    def member(email, college, code=None):
+        body = {"name": "Member", "email": email, "password": "safe-password-123", "college_id": ids[college]}
+        if code:
+            body["join_code"] = code
+        response = client.post("/api/auth/register", json=body)
+        assert response.status_code == 201, response.text
+        _mark_verified(Session, response.json()["user"]["id"])
+        return {"Authorization": f"Bearer {response.json()['access_token']}"}, response.json()["user"]["id"]
+
+    try:
+        registered = client.post("/api/auth/register", json={"name": "Root", "email": "root@alpha.example",
+                                                              "password": "safe-password-123", "college_id": ids["alpha"]})
+        root = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+        assert registered.json()["user"]["is_admin"] is False
+        assert client.get("/api/admin/audit", headers=root).status_code == 403
+        token = re.search(r"#token=([A-Za-z0-9_-]+)", MEMORY_OUTBOX[-1].text).group(1)
+        assert client.post("/api/auth/verify-email/confirm", json={"token": token}).json() == {"verified": True}
+
+        owner, _ = member("owner@alpha.example", "alpha")
+        claimants = [member(f"c{i}@alpha.example", "alpha")[0] for i in range(2)]
+        beta_admin, beta_admin_id = member("admin@beta.example", "beta", "BETA-CODE")
+        with Session() as db:
+            db.get(User, beta_admin_id).is_admin = True
+            db.commit()
+        item = client.post("/api/items", headers=owner, json={
+            "status": "found", "title": "Silver laptop", "description": "", "category": "Electronics", "location_name": "Library",
+            "latitude": 28.6, "longitude": 77.2, "occurred_at": datetime.now(timezone.utc).isoformat()}).json()["id"]
+        claims = [client.post(f"/api/items/{item}/claims", headers=h, json={"message": "This laptop is mine"}).json()["id"]
+                  for h in claimants]
+        assert client.patch(f"/api/claims/{claims[0]}", headers=root, json={"status": "approved"}).status_code == 200
+
+        rows = client.get("/api/admin/audit", headers=root).json()
+        assert [(r["action"], r["target_id"]) for r in rows] == [
+            ("claim.auto_reject", claims[1]), ("claim.approve", claims[0]), ("admin.auto_grant", rows[2]["target_id"])]
+        assert client.get("/api/admin/audit", headers=beta_admin, params={"college_id": ids["alpha"]}).json() == []
+
+        with engine.connect() as connection:
+            for statement in ("UPDATE admin_audit_events SET action = 'admin.revoke'", "DELETE FROM admin_audit_events"):
+                with pytest.raises(DBAPIError, match="append-only"):
+                    with connection.begin():
+                        connection.execute(text(statement))
+            with pytest.raises(IntegrityError):  # an Alpha actor recorded in Beta
+                with connection.begin():
+                    connection.execute(text(
+                        "INSERT INTO admin_audit_events (college_id, actor_type, actor_id, action, target_type, created_at) "
+                        "VALUES (:college, 'user', :actor, 'claim.reject', 'claim', now())"),
+                        {"college": ids["beta"], "actor": rows[1]["actor_id"]})
+        with Session() as db:
+            assert db.query(AdminAuditEvent).count() == 3
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous
+        engine.dispose()
+
+    command.downgrade(config, "20261004_0009")
+    engine = create_engine(pg_url)
+    with engine.connect() as connection:
+        assert "admin_audit_events" not in inspect(connection).get_table_names()
+        assert connection.execute(text("SELECT COUNT(*) FROM pg_proc WHERE proname = 'admin_audit_events_append_only'")).scalar_one() == 0
+        assert connection.execute(text("SELECT COUNT(*) FROM claims")).scalar_one() == 2
+    engine.dispose()
+    command.upgrade(config, "head")
+    engine = create_engine(pg_url)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT COUNT(*) FROM pg_trigger WHERE tgname = 'admin_audit_events_no_update_delete'")).scalar_one() == 1
+    engine.dispose()

@@ -2,11 +2,11 @@ from datetime import datetime, timezone
 from enum import Enum
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import (Boolean, CheckConstraint, DateTime, Enum as SqlEnum, Float, ForeignKey, ForeignKeyConstraint, Index,
-                        Integer, JSON, String, Text, UniqueConstraint, text)
+from sqlalchemy import (DDL, Boolean, CheckConstraint, DateTime, Enum as SqlEnum, Float, ForeignKey, ForeignKeyConstraint, Index,
+                        Integer, JSON, String, Text, UniqueConstraint, event, text)
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.types import UserDefinedType
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, Session as OrmSession, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
 
 from app.db import Base
@@ -261,3 +261,85 @@ class ItemImageAnalysis(Base):
     search_text: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+AUDIT_ACTIONS = ("claim.approve", "claim.reject", "claim.auto_reject", "admin.grant", "admin.revoke", "admin.auto_grant")
+AUDIT_TARGET_TYPES = ("claim", "user")
+# user = a signed-in member (actor_id set); cli = the server-shell operator CLI; system = an automatic rule
+# (e.g. ADMIN_EMAIL after verification). cli/system rows have no actor_id: no placeholder account exists.
+AUDIT_ACTOR_TYPES = ("user", "cli", "system")
+
+
+def _sql_in(values: tuple[str, ...]) -> str:
+    return ", ".join(f"'{value}'" for value in values)
+
+
+class AdminAuditEvent(Base):
+    """Append-only, college-scoped record of a sensitive action. Created only by app.audit.
+
+    Updates and deletes are refused by the ORM (below) and by database triggers.
+    `details` holds only the small allow-listed fields app.audit accepts: never contact
+    details, OCR, hashes, tokens or request bodies.
+    """
+    __tablename__ = "admin_audit_events"
+    __table_args__ = (
+        ForeignKeyConstraint(["actor_id", "college_id"], ["users.id", "users.college_id"],
+                             name="fk_admin_audit_events_actor_same_college"),
+        CheckConstraint(f"action IN ({_sql_in(AUDIT_ACTIONS)})", name="ck_admin_audit_events_action"),
+        CheckConstraint(f"target_type IN ({_sql_in(AUDIT_TARGET_TYPES)})", name="ck_admin_audit_events_target_type"),
+        CheckConstraint(f"actor_type IN ({_sql_in(AUDIT_ACTOR_TYPES)})", name="ck_admin_audit_events_actor_type"),
+        CheckConstraint("(actor_type = 'user' AND actor_id IS NOT NULL) OR (actor_type <> 'user' AND actor_id IS NULL)",
+                        name="ck_admin_audit_events_actor"),
+        Index("ix_admin_audit_events_college_created", "college_id", "created_at"),
+        Index("ix_admin_audit_events_actor_created", "actor_id", "created_at"),
+        Index("ix_admin_audit_events_college_target", "college_id", "target_type", "target_id"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    college_id: Mapped[int] = mapped_column(ForeignKey("colleges.id", name="fk_admin_audit_events_college_id"))
+    actor_type: Mapped[str] = mapped_column(String(16))
+    actor_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    action: Mapped[str] = mapped_column(String(40))
+    target_type: Mapped[str] = mapped_column(String(16))
+    target_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    details: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+AUDIT_APPEND_ONLY_MESSAGE = "admin_audit_events is append-only"
+# Migration 20261005_0010 holds a frozen copy, so create_all (tests) and Alembic build the same guards.
+AUDIT_TRIGGER_DDL = {
+    "sqlite": [
+        f"CREATE TRIGGER admin_audit_events_no_update BEFORE UPDATE ON admin_audit_events "
+        f"BEGIN SELECT RAISE(ABORT, '{AUDIT_APPEND_ONLY_MESSAGE}'); END",
+        f"CREATE TRIGGER admin_audit_events_no_delete BEFORE DELETE ON admin_audit_events "
+        f"BEGIN SELECT RAISE(ABORT, '{AUDIT_APPEND_ONLY_MESSAGE}'); END",
+    ],
+    "postgresql": [
+        "CREATE OR REPLACE FUNCTION admin_audit_events_append_only() RETURNS trigger LANGUAGE plpgsql AS "
+        f"$$ BEGIN RAISE EXCEPTION '{AUDIT_APPEND_ONLY_MESSAGE}'; END $$",
+        "CREATE TRIGGER admin_audit_events_no_update_delete BEFORE UPDATE OR DELETE ON admin_audit_events "
+        "FOR EACH ROW EXECUTE FUNCTION admin_audit_events_append_only()",
+    ],
+}
+AUDIT_POSTGRES_DROP_FUNCTION = "DROP FUNCTION IF EXISTS admin_audit_events_append_only()"
+
+for _dialect, _statements in AUDIT_TRIGGER_DDL.items():
+    for _statement in _statements:
+        event.listen(AdminAuditEvent.__table__, "after_create", DDL(_statement).execute_if(dialect=_dialect))
+event.listen(AdminAuditEvent.__table__, "after_drop", DDL(AUDIT_POSTGRES_DROP_FUNCTION).execute_if(dialect="postgresql"))
+
+
+class AuditLogIsAppendOnly(RuntimeError):
+    pass
+
+
+@event.listens_for(AdminAuditEvent, "before_update")
+@event.listens_for(AdminAuditEvent, "before_delete")
+def _refuse_audit_change(_mapper, _connection, _target):
+    raise AuditLogIsAppendOnly(AUDIT_APPEND_ONLY_MESSAGE)
+
+
+@event.listens_for(OrmSession, "do_orm_execute")
+def _refuse_bulk_audit_change(state):
+    if (state.is_update or state.is_delete) and any(mapper.class_ is AdminAuditEvent for mapper in state.all_mappers):
+        raise AuditLogIsAppendOnly(AUDIT_APPEND_ONLY_MESSAGE)

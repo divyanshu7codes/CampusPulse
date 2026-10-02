@@ -113,7 +113,8 @@ def test_fresh_database_upgrade_to_head_creates_application_tables(tmp_path, mon
     with engine.connect() as connection:
         table_names = set(inspect(connection).get_table_names())
         assert {"users", "items", "claims", "match_feedback"}.issubset(table_names)
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261004_0009"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261005_0010"
+        assert "admin_audit_events" in table_names
         item_columns = {column["name"] for column in inspect(connection).get_columns("items")}
         assert {"text_embedding", "location", "image_embedding_provider", "text_embedding_provider"}.issubset(item_columns)
     engine.dispose()
@@ -449,7 +450,7 @@ def test_0009_adds_image_analysis_without_backfill(tmp_path, monkeypatch):
         before = {table: connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all() for table in tables}
     engine.dispose()
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261004_0009")  # this revision only; later revisions have their own tests
     engine = create_engine(database_url)
     with engine.begin() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261004_0009"
@@ -497,4 +498,94 @@ def test_0009_downgrade_and_reapply(tmp_path, monkeypatch):
     with engine.connect() as connection:
         assert "item_image_analyses" in inspect(connection).get_table_names()
         assert connection.execute(text("SELECT COUNT(*) FROM item_image_analyses")).scalar_one() == 0
+    engine.dispose()
+
+
+AUDIT_INSERT = ("INSERT INTO admin_audit_events (college_id, actor_type, actor_id, action, target_type, target_id, details, created_at) "
+                "VALUES (:college, :actor_type, :actor, :action, :target_type, 1, NULL, '2025-01-01')")
+
+
+def test_0010_adds_append_only_audit_log_without_touching_data(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'audit.db').as_posix()}"
+    config = _config(database_url, monkeypatch)
+    command.upgrade(config, "20260929_0005")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        _seed_0005(connection)
+    engine.dispose()
+    command.upgrade(config, "20261004_0009")
+    tables = ("colleges", "users", "items", "claims", "notifications", "email_verification_tokens", "item_image_analyses")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        before = {table: connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all() for table in tables}
+    engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261005_0010"
+        for table, rows in before.items():  # nothing existing is rewritten, and no admin is granted or revoked
+            assert connection.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings().all() == rows
+        assert connection.execute(text("SELECT COUNT(*) FROM admin_audit_events")).scalar_one() == 0  # no backfill
+        columns = {c["name"]: c for c in inspect(connection).get_columns("admin_audit_events")}
+        assert set(columns) == {"id", "college_id", "actor_type", "actor_id", "action", "target_type", "target_id",
+                                "details", "created_at"}
+        assert not columns["college_id"]["nullable"] and not columns["action"]["nullable"] and not columns["created_at"]["nullable"]
+        fks = {fk["name"]: fk for fk in inspect(connection).get_foreign_keys("admin_audit_events")}
+        assert fks["fk_admin_audit_events_actor_same_college"]["constrained_columns"] == ["actor_id", "college_id"]
+        assert fks["fk_admin_audit_events_actor_same_college"]["referred_columns"] == ["id", "college_id"]
+        assert fks["fk_admin_audit_events_college_id"]["referred_table"] == "colleges"
+        indexes = {ix["name"]: ix["column_names"] for ix in inspect(connection).get_indexes("admin_audit_events")}
+        assert indexes["ix_admin_audit_events_college_created"] == ["college_id", "created_at"]
+        assert indexes["ix_admin_audit_events_actor_created"] == ["actor_id", "created_at"]
+        assert indexes["ix_admin_audit_events_college_target"] == ["college_id", "target_type", "target_id"]
+
+        connection.execute(text("PRAGMA foreign_keys=ON"))
+        connection.execute(text("INSERT INTO colleges (slug,name,membership_policy,allowed_email_domains,center_latitude,"
+                                "center_longitude,is_active,created_at) VALUES ('second','Second College','closed','[]',0,0,1,'2025-01-01')"))
+        connection.execute(text(AUDIT_INSERT), {"college": 1, "actor_type": "user", "actor": 1, "action": "claim.approve",
+                                                "target_type": "claim"})
+        connection.execute(text(AUDIT_INSERT), {"college": 1, "actor_type": "cli", "actor": None, "action": "admin.grant",
+                                                "target_type": "user"})
+        for bad in ({"college": 2, "actor_type": "user", "actor": 1, "action": "claim.approve", "target_type": "claim"},
+                    {"college": 1, "actor_type": "user", "actor": None, "action": "claim.approve", "target_type": "claim"},
+                    {"college": 1, "actor_type": "cli", "actor": 1, "action": "admin.grant", "target_type": "user"},
+                    {"college": 1, "actor_type": "root", "actor": None, "action": "admin.grant", "target_type": "user"},
+                    {"college": 1, "actor_type": "cli", "actor": None, "action": "item.delete", "target_type": "user"},
+                    {"college": 1, "actor_type": "cli", "actor": None, "action": "admin.grant", "target_type": "college"},
+                    {"college": None, "actor_type": "cli", "actor": None, "action": "admin.grant", "target_type": "user"}):
+            with pytest.raises(Exception):
+                with connection.begin_nested():
+                    connection.execute(text(AUDIT_INSERT), bad)
+        for statement in ("UPDATE admin_audit_events SET action = 'admin.revoke'", "DELETE FROM admin_audit_events"):
+            with pytest.raises(Exception, match="append-only"):
+                with connection.begin_nested():
+                    connection.execute(text(statement))
+        assert connection.execute(text("SELECT COUNT(*) FROM admin_audit_events")).scalar_one() == 2
+    engine.dispose()
+
+
+def test_0010_downgrade_and_reapply(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{(tmp_path / 'audit-roundtrip.db').as_posix()}"
+    config = _config(database_url, monkeypatch)
+    command.upgrade(config, "20260929_0005")
+    engine = create_engine(database_url)
+    with engine.begin() as connection:
+        _seed_0005(connection)
+    engine.dispose()
+    command.upgrade(config, "head")
+    command.downgrade(config, "20261004_0009")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert "admin_audit_events" not in inspect(connection).get_table_names()
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261004_0009"
+        assert connection.execute(text("SELECT COUNT(*) FROM claims")).scalar_one() == 2
+        assert connection.execute(text("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'")).scalar_one() == 0
+    engine.dispose()
+    command.upgrade(config, "head")
+    engine = create_engine(database_url)
+    with engine.connect() as connection:
+        assert "admin_audit_events" in inspect(connection).get_table_names()
+        triggers = set(connection.execute(text("SELECT name FROM sqlite_master WHERE type = 'trigger'")).scalars())
+        assert triggers == {"admin_audit_events_no_update", "admin_audit_events_no_delete"}
     engine.dispose()

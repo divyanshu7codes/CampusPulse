@@ -1,0 +1,95 @@
+"""Append-only admin audit log: the only place AdminAuditEvent rows are created or read.
+
+- record_event() joins the caller's transaction (flush, never commit), so an event and the
+  change it describes are saved or rolled back together.
+- Actions, target types and actor types come from fixed allow-lists; a claim action always
+  targets a claim and an admin action always targets a user.
+- details accepts only the keys and values in DETAIL_RULES. Anything else is a programming
+  error and raises, so contact details, OCR, hashes, tokens or request bodies can't slip in.
+- Reads are always scoped to the admin's own college.
+"""
+from collections.abc import Mapping
+from typing import Literal
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models import AUDIT_ACTIONS, AUDIT_ACTOR_TYPES, AdminAuditEvent, User
+
+AuditAction = Literal["claim.approve", "claim.reject", "claim.auto_reject", "admin.grant", "admin.revoke", "admin.auto_grant"]
+AuditTargetType = Literal["claim", "user"]
+ActorType = Literal["user", "cli", "system"]
+
+TARGET_TYPE_FOR = {
+    "claim.approve": "claim", "claim.reject": "claim", "claim.auto_reject": "claim",
+    "admin.grant": "user", "admin.revoke": "user", "admin.auto_grant": "user",
+}
+assert set(TARGET_TYPE_FOR) == set(AUDIT_ACTIONS)
+
+CLAIM_STATUSES = {"pending", "approved", "rejected"}
+DETAIL_RULES: dict[str, object] = {
+    "previous_status": CLAIM_STATUSES,
+    "new_status": CLAIM_STATUSES,
+    "review": {"explicit", "automatic"},
+    "reviewer_role": {"owner", "admin"},
+    "item_id": int,
+    "approved_claim_id": int,
+    "previous_is_admin": bool,
+    "new_is_admin": bool,
+    "source": {"cli", "verified_admin_email"},
+}
+MAX_PAGE_SIZE = 100
+
+
+def _clean_details(details: Mapping[str, object] | None) -> dict | None:
+    if not details:
+        return None
+    clean = {}
+    for key, value in details.items():
+        rule = DETAIL_RULES.get(key)
+        if rule is None:
+            raise ValueError(f"Audit detail {key!r} is not allowed")
+        if rule is bool:
+            ok = type(value) is bool
+        elif rule is int:
+            ok = type(value) is int and value > 0
+        else:
+            ok = isinstance(value, str) and value in rule
+        if not ok:
+            raise ValueError(f"Audit detail {key!r} has a value that is not allowed")
+        clean[key] = value
+    return clean
+
+
+def record_event(db: Session, *, action: AuditAction, college_id: int, target_id: int | None,
+                 actor: User | None = None, actor_type: ActorType = "user",
+                 details: Mapping[str, object] | None = None) -> AdminAuditEvent:
+    """Add one event to the caller's transaction. Does not commit."""
+    if action not in TARGET_TYPE_FOR:
+        raise ValueError(f"Unknown audit action {action!r}")
+    if actor_type not in AUDIT_ACTOR_TYPES:
+        raise ValueError(f"Unknown audit actor type {actor_type!r}")
+    if actor_type == "user":
+        if actor is None or actor.college_id != college_id:
+            raise ValueError("A user-actor audit event must be recorded in the actor's own college")
+    elif actor is not None:
+        raise ValueError("CLI and system audit events have no user actor")
+    event = AdminAuditEvent(college_id=college_id, actor_type=actor_type, actor_id=actor.id if actor else None,
+                            action=action, target_type=TARGET_TYPE_FOR[action], target_id=target_id,
+                            details=_clean_details(details))
+    db.add(event)
+    db.flush()
+    return event
+
+
+def list_events(db: Session, admin: User, *, limit: int, before_id: int | None = None,
+                action: AuditAction | None = None, target_type: AuditTargetType | None = None) -> list[AdminAuditEvent]:
+    """Newest first (id descending); page with before_id = the last id received."""
+    query = select(AdminAuditEvent).where(AdminAuditEvent.college_id == admin.college_id)
+    if before_id is not None:
+        query = query.where(AdminAuditEvent.id < before_id)
+    if action is not None:
+        query = query.where(AdminAuditEvent.action == action)
+    if target_type is not None:
+        query = query.where(AdminAuditEvent.target_type == target_type)
+    return db.scalars(query.order_by(AdminAuditEvent.id.desc()).limit(max(1, min(limit, MAX_PAGE_SIZE)))).all()

@@ -7,6 +7,8 @@
 - Resend limits come from the user's token rows (no Redis).
 - The plaintext token exists only in memory long enough to build the emailed link.
   It is never logged, stored, or returned by the API.
+- ADMIN_EMAIL becomes an admin only here, when that address is first verified, and the
+  grant is recorded as admin.auto_grant in the same commit. Registration never grants it.
 """
 import hashlib
 import logging
@@ -16,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app import audit
 from app.config import settings
 from app.email import get_email_service
 from app.models import EmailVerificationToken, User
@@ -114,8 +117,19 @@ def confirm_token(db: Session, token: str) -> bool:
     record.used_at = now
     if user.email_verified_at is None:
         user.email_verified_at = now
+        _grant_configured_admin(db, user)
     db.commit()
     return True
+
+
+def _grant_configured_admin(db: Session, user: User) -> None:
+    """First verification of ADMIN_EMAIL: make it an admin of its own college only. Does not commit."""
+    configured = normalize_email(settings.admin_email or "")
+    if not configured or normalize_email(user.email) != configured or user.is_admin:
+        return
+    user.is_admin = True
+    audit.record_event(db, action="admin.auto_grant", college_id=user.college_id, target_id=user.id, actor_type="system",
+                       details={"previous_is_admin": False, "new_is_admin": True, "source": "verified_admin_email"})
 
 
 def status(db: Session, user: User) -> dict:

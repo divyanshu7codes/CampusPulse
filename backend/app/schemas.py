@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr, field_validator, model_validator
 
 
 class RegisterIn(BaseModel):
@@ -229,6 +229,24 @@ class NotificationOut(BaseModel):
     is_read: bool
     created_at: datetime
     read_at: datetime | None
+
+
+class AdminAuditEventOut(BaseModel):
+    """Never exposes college_id or anything about the actor beyond its type and member id."""
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    action: str
+    target_type: str
+    target_id: int | None
+    actor_type: str
+    actor_id: int | None
+    details: dict[str, str | int | bool] = Field(default_factory=dict)
+    created_at: datetime
+
+    @field_validator("details", mode="before")
+    @classmethod
+    def empty_details(cls, value):
+        return value or {}
 
 
 class UnreadCountOut(BaseModel):

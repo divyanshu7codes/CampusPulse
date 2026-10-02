@@ -17,6 +17,8 @@ Run from backend/ (uses DATABASE_URL like the API):
 Nothing here guesses a real college or domain: every value is supplied by the operator.
 Join codes are stored only as hashes; a generated code is printed once.
 Image commands print ids, statuses and counts only: never OCR words or identifier hashes.
+Admin grants/revokes that change a role are written to the audit log (actor_type "cli",
+no actor account) in the same commit as the change.
 """
 import argparse
 import getpass
@@ -26,6 +28,7 @@ import sys
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
+from app import audit
 from app.db import SessionLocal
 from app.models import College, MembershipPolicy, User
 from app.security import hash_join_code
@@ -177,7 +180,12 @@ def _set_admin(db, email: str, value: bool) -> None:
     if value and user.email_verified_at is None:
         # There is deliberately no command that marks an email verified.
         raise CliError(f"{user.email} has not verified their college email; admins must verify before they can be granted")
+    previous = bool(user.is_admin)
     user.is_admin = value
+    if previous != value:
+        audit.record_event(db, action="admin.grant" if value else "admin.revoke", college_id=user.college_id,
+                           target_id=user.id, actor_type="cli",
+                           details={"previous_is_admin": previous, "new_is_admin": value, "source": "cli"})
     db.commit()
     verb = "is now an admin of" if value else "is no longer an admin of"
     print(f"{user.email} {verb} {user.college.name} ({user.college.slug}) only")
