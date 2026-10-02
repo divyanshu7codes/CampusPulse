@@ -1,4 +1,5 @@
 import { ReactElement, useEffect, useRef } from 'react'
+import { BottomNav } from './components/layout/BottomNav'
 import { Footer } from './components/layout/Footer'
 import { Navbar } from './components/layout/Navbar'
 import { ToastRegion } from './components/ui/Feedback'
@@ -74,11 +75,12 @@ function Shell() {
   }, [pathname, hash])
 
   return (
-    <div className={`app ${isAuth ? 'app-auth' : ''}`}>
+    <div className={`app ${isAuth ? 'app-auth' : 'app-with-bottom-nav'}`}>
       <a className="skip-link" href="#main">Skip to content</a>
       <Navbar />
       <main id="main" ref={main} tabIndex={-1}>{route.element}</main>
       {!isAuth && <Footer />}
+      {!isAuth && <BottomNav />}
       <ToastRegion />
     </div>
   )

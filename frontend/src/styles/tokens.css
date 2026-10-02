@@ -97,6 +97,9 @@
 
   /* Minimum touch target for coarse pointers (see mobile.css). */
   --tap: 44px;
+
+  /* Small-screen bottom navigation bar, excluding the safe-area padding below it (see layout.css). */
+  --bottom-nav-h: 58px;
 }
 
 @supports (height: 100dvh) {
