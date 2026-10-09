@@ -1,4 +1,5 @@
-export const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+// Origin of the API, without a trailing slash. Vercel builds refuse to run without it (vite.config.ts).
+export const API = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/+$/, '')
 export type College = { id:number; slug:string; name:string; center_latitude:number; center_longitude:number }
 /** A college open for sign-up, with the hints the signup form shows. */
 export type CollegeOption = { id:number; slug:string; name:string; email_domains:string[]; requires_email_domain:boolean; requires_join_code:boolean; accepts_join_code:boolean }
@@ -99,6 +100,8 @@ export const api = {
   /** Server search: report text plus safe photo details (colours, labels, brand/model words). */
   searchItems: (q:string) => request<Item[]>(`/api/items?q=${encodeURIComponent(q)}`),
   imageAnalysis: (id:number) => request<ImageAnalysis>(`/api/items/${id}/image-analysis`),
+  /** Short-lived signed link to a report's photo (see lib/photoUrl). `expires_in` is seconds; null = does not expire. */
+  imageUrl: (id:number) => request<{url:string; expires_in:number|null}>(`/api/items/${id}/image-url`),
   item: (id:number) => request<Item>(`/api/items/${id}`),
   stats: () => request<CollegeStats>('/api/stats'),
   create: (data:unknown) => request<Item>('/api/items',{method:'POST',body:JSON.stringify(data)}),

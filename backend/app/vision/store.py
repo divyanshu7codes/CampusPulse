@@ -12,19 +12,17 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
-from pathlib import Path
 import re
 
 from sqlalchemy import exists, or_, select
 from sqlalchemy.orm import Session
 
-from app.config import settings
+from app import storage
 from app.models import Item, ItemImageAnalysis, ItemStatus
 from app.vision.colors import sorted_colors
 from app.vision.intelligence import ImageAnalysis, ImageIntelligenceService
 
 logger = logging.getLogger(__name__)
-_UPLOAD_PATH_RE = re.compile(r"^/uploads/([0-9a-f]{32}\.(?:jpg|png))$")
 _SEARCH_TERM_RE = re.compile(r"[a-z0-9]+")
 SEARCH_COLOR_MIN_SHARE = 0.10
 MAX_SEARCH_TERMS = 6
@@ -83,13 +81,12 @@ def clear_text_evidence(db: Session, item: Item) -> None:
 
 def read_upload(image_path: str | None) -> bytes | None:
     """Bytes of a stored upload. Only names the API itself generates are accepted."""
-    match = _UPLOAD_PATH_RE.match(image_path or "")
-    if not match:
+    key = storage.key_from_image_path(image_path)
+    if not key:
         return None
-    path = Path(settings.upload_dir, match.group(1))
     try:
-        return path.read_bytes()
-    except OSError:
+        return storage.get_storage().get(key)
+    except storage.ObjectNotFound:
         return None
 
 

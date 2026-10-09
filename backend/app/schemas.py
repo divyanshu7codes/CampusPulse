@@ -150,6 +150,12 @@ class DetectedLabel(BaseModel):
     confidence: float
 
 
+class ItemImageUrlOut(BaseModel):
+    """A link to a report's photo. expires_in is None only when the bucket was deliberately made public."""
+    url: str
+    expires_in: int | None
+
+
 class ImageAnalysisOut(BaseModel):
     """Owner/admin view of a photo analysis. Never raw OCR text, identifier values or hashes."""
     item_id: int

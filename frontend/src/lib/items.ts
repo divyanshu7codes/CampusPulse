@@ -1,4 +1,4 @@
-import { API, Item } from '../api'
+import { Item } from '../api'
 
 export const CATEGORIES = ['Electronics', 'ID & Cards', 'Bags', 'Keys', 'Clothing', 'Books', 'Other']
 
@@ -8,8 +8,6 @@ export const CAMPUS_CENTER: [number, number] = [28.6139, 77.2090]
 export type ItemStatus = Item['status']
 
 export const STATUS_LABEL: Record<ItemStatus, string> = { lost: 'Lost', found: 'Found', resolved: 'Resolved' }
-
-export const imageUrl = (item: Pick<Item, 'image_path'>) => (item.image_path ? `${API}${item.image_path}` : null)
 
 export const itemHref = (item: Pick<Item, 'id'> | number) => `/items/${typeof item === 'number' ? item : item.id}`
 

@@ -52,10 +52,16 @@ The API reads a `.env` file from its working directory and standard environment 
 
 | Variable | Purpose | Local default / Docker behavior |
 |---|---|---|
-| `DATABASE_URL` | SQLAlchemy connection | SQLite locally; Compose supplies PostgreSQL |
+| `APP_ENV` | `development` or `production`. `production` makes the API refuse to start on development defaults (see Production deployment). Always treated as `production` on Render | `development` |
+| `DATABASE_URL` | SQLAlchemy connection. `postgres://` and `postgresql://` URLs are read as `postgresql+psycopg://` | SQLite locally; Compose supplies PostgreSQL |
 | `JWT_SECRET` | Signs login tokens | Local development fallback only; required in Compose |
 | `POSTGRES_PASSWORD` | Database password | Required by Compose; `.env.example` leaves it blank |
-| `UPLOAD_DIR` | Image storage directory | `uploads`; Compose uses a persistent volume |
+| `UPLOAD_DIR` | Image storage directory (`STORAGE_BACKEND=local`) | `uploads`; Compose uses a persistent volume |
+| `STORAGE_BACKEND` | Where photos are stored: `local` (`UPLOAD_DIR`) or `s3` (private S3-compatible bucket such as Cloudflare R2) | `local` |
+| `S3_ENDPOINT_URL`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION` | Bucket settings for `STORAGE_BACKEND=s3`. R2 endpoint: `https://<account id>.r2.cloudflarestorage.com`, region `auto` | Empty; the API refuses to start with `s3` and no bucket or keys |
+| `S3_PUBLIC_BASE_URL` | Only for a deliberately public bucket/domain: photo links become `{base}/{name}` and never expire | Empty: bucket stays private behind signed links |
+| `STORAGE_SIGNED_URL_SECONDS` | Lifetime of signed photo links | `300` |
+| `LEGACY_UPLOAD_LINKS` | `true`: `/uploads/<name>` also opens without sign-in (older clients). `false`: only signed links from `GET /api/items/{id}/image-url` work, which is all the web app uses; set `false` in production | `true` |
 | `CORS_ORIGINS` | Allowed browser origins | `http://localhost:5173` |
 | `VITE_API_URL` | API origin embedded in frontend build | `http://localhost:8000` |
 | `AI_PROVIDER` | `offline`, compatibility alias `mock`, or `clip` | `offline` |
@@ -79,6 +85,45 @@ docker compose up --build
 ```
 
 Compose builds PostgreSQL/PostGIS/pgvector, the API, and a production-built Nginx frontend. The API waits for the database health check, applies Alembic migrations, then starts; the frontend waits for API health. Database files and uploaded images use named volumes. The frontend API origin is a build argument, so set `VITE_API_URL` to an origin reachable by the user's browser when hosting outside localhost. The included HTTP setup is for local demos; use HTTPS and production secret management for deployment.
+
+## Production deployment (Vercel + Render + R2)
+
+The frontend is a static Vercel site, the API is a Render Docker web service, the database is managed PostgreSQL with the PostGIS and pgvector extensions, and photos live in a private Cloudflare R2 bucket. Set every value below in the platform's dashboard. Never commit them, and never put a secret in a `VITE_*` variable (those are compiled into the public JavaScript).
+
+**Vercel (frontend).** Root Directory `frontend`; the Vite preset supplies `npm run build` and `dist`. `frontend/vercel.json` sends app routes to `index.html` and leaves `/assets`, `/icons`, `sw.js`, `offline.html` and the manifest as real files.
+
+| Variable | Value |
+|---|---|
+| `VITE_API_URL` | `https://<your-api>.onrender.com` (origin only). A Vercel build fails if it is missing, not `https://`, or localhost |
+
+**Render (API).** Web service, runtime Docker, Root Directory `backend`, health check path `/health`, one instance. Leave the Docker command empty: the image applies `alembic upgrade head` and then serves on Render's `PORT`. If a migration fails, the new version does not start and the previous deploy keeps serving.
+
+| Variable | Value |
+|---|---|
+| `DATABASE_URL` | The database's internal connection URL. `postgresql://` is accepted and read as `postgresql+psycopg://` |
+| `JWT_SECRET` | New random value, 32+ characters (for example `python -c "import secrets; print(secrets.token_urlsafe(48))"`) |
+| `CORS_ORIGINS` | Exact Vercel origin, e.g. `https://campuspulse.vercel.app`; comma-separate several. No wildcard, no path |
+| `FRONTEND_URL` | Same origin; used in verification emails |
+| `EMAIL_BACKEND` | `smtp` |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_SECURITY` | Your mail provider. `SMTP_SECURITY`: `starttls` (port 587) or `ssl` (port 465) |
+| `EMAIL_FROM` (alias `SMTP_FROM`) | Sender, e.g. `CampusPulse <no-reply@your-domain>` |
+| `STORAGE_BACKEND` | `s3` |
+| `S3_ENDPOINT_URL` | `https://<account id>.r2.cloudflarestorage.com` |
+| `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Bucket name and an R2 API token limited to object read/write on that bucket |
+| `S3_REGION` | `auto` |
+| `S3_PUBLIC_BASE_URL` | Leave empty (private bucket, signed links) |
+| `STORAGE_SIGNED_URL_SECONDS` | `300` |
+| `LEGACY_UPLOAD_LINKS` | `false` |
+| `ADMIN_EMAIL` | Optional: the address that becomes its college's admin once verified |
+| `IMAGE_IDENTIFIER_HASH_SECRET` | Optional: separate random value, enables serial-number fingerprints |
+
+Leave `AI_PROVIDER=offline` and `ATTRIBUTE_BACKEND=none` (the defaults): the CLIP build does not fit small instances. `APP_ENV` need not be set on Render; elsewhere set `APP_ENV=production`.
+
+**Startup check.** In production the API (and `alembic`, and the CLI) exits with a list of what is wrong, without printing any value, if it finds the default or a short `JWT_SECRET`, a non-PostgreSQL `DATABASE_URL`, a `CORS_ORIGINS` or `FRONTEND_URL` that is not a public `https://` address or that do not agree, `STORAGE_BACKEND` other than `s3` or missing bucket settings, or email that is not SMTP with a real sender.
+
+**Database.** PostgreSQL 16 with `postgis` and `vector` (pgvector 0.5 or newer for the HNSW indexes) available to the application role; the migrations run `CREATE EXTENSION IF NOT EXISTS` for both.
+
+**First deploy.** A new database has no colleges, so nobody can register until one exists. Create it with the CLI (Render shell, or locally with `DATABASE_URL` set to the database's external URL): `python -m app.cli colleges create --help`. Photos from an earlier local install keep working if their files are copied into the bucket root under the same names.
 
 ## Migrations and database notes
 

@@ -1,14 +1,13 @@
-from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -22,10 +21,10 @@ from app.models import (AdminAuditEvent, Claim, ClaimModerationNote, ClaimStatus
 from app.schemas import (AdminAuditEventOut, AdminClaimOut, AdminListingReportOut, AdminUserOut, AdminUserStatusIn,
                          ClaimCreate, ClaimHistoryEntryOut, ClaimModerationIn, TrustSummaryOut,
                          ListingModerationIn, ListingReportIn, ListingReportReceipt, ListingReportReviewIn, ModeratedItemOut, ClaimOut, ClaimQuestionOut, ClaimReceipt, ClaimReview, CollegePublic, CollegeStats,
-                         DashboardOut, ImageAnalysisOut, ItemCreate, ItemOut, LoginIn, MatchOut, NotificationOut, ReadAllIn, ReadAllOut,
+                         DashboardOut, ImageAnalysisOut, ItemCreate, ItemImageUrlOut, ItemOut, LoginIn, MatchOut, NotificationOut, ReadAllIn, ReadAllOut,
                          RegisterIn, TokenOut, UnreadCountOut, UserOut, VerificationConfirmIn, VerificationConfirmOut,
                          VerificationSendOut)
-from app import audit, notifications, verification
+from app import audit, notifications, storage, verification
 from app.vision import ImageIntelligenceService
 from app.vision import store as vision_store
 from app.security import create_token, hash_password, hash_verification_answer, verify_password, verify_verification_answer
@@ -34,10 +33,32 @@ from app.tenancy import (ACCOUNT_SUSPENDED, CODE_POLICIES, DOMAIN_POLICIES, clai
                          get_user_for_admin, get_visible_item_for_user, items_in_college, membership_allowed,
                          registration_open, users_in_college, verified_member, visible_items_in_college)
 
-Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
+storage.get_storage()  # fail at startup, not on the first upload, if the configured backend is incomplete
 app = FastAPI(title="Campus Lost & Found AI", version="1.0.0", description="Campus item recovery with explainable multimodal matching.")
 app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
-app.mount("/uploads", StaticFiles(directory=settings.upload_dir), name="uploads")
+
+
+@app.api_route("/uploads/{name}", methods=["GET", "HEAD"], include_in_schema=False)
+async def serve_upload(name: str, request: Request, expires: int | None = None, signature: str | None = None):
+    """The photo behind an item's image_path (/uploads/<name>), whichever backend stores it.
+
+    local: the file itself, served exactly as the former StaticFiles mount did. s3: a redirect to a
+    short-lived signed link; the bucket stays private and the bytes never pass through this API.
+    With LEGACY_UPLOAD_LINKS=false only signed links (GET /api/items/{id}/image-url) are accepted.
+    """
+    signed = expires is not None and signature is not None and storage.verify_link(name, expires, signature)
+    if not storage.valid_key(name) or not (settings.legacy_upload_links or signed):
+        raise HTTPException(404, "Not Found")
+    store = storage.get_storage()
+    if isinstance(store, storage.LocalStorage):
+        return await StaticFiles(directory=store.directory).get_response(name, request.scope)
+    # The browser may reuse the redirect, but never for longer than the link it points at stays valid.
+    reuse = max(0, settings.storage_signed_url_seconds - 60) if store.signed_links else 0
+    try:
+        link = await run_in_threadpool(store.url, name)
+    except storage.StorageError as exc:
+        raise HTTPException(503, "Photo storage is temporarily unavailable") from exc
+    return RedirectResponse(link, status_code=302, headers={"Cache-Control": f"private, max-age={reuse}"})
 
 
 class NoStoreApiResponses:
@@ -250,9 +271,12 @@ async def upload_image(item_id: int, background_tasks: BackgroundTasks, image: U
         raise HTTPException(503, "Image analysis is temporarily unavailable") from exc
     suffix = {"image/jpeg": ".jpg", "image/png": ".png"}[storage_mime]
     filename = f"{uuid4().hex}{suffix}"
-    stored_path = Path(settings.upload_dir, filename)
-    stored_path.write_bytes(safe_content)
-    item.image_path = f"/uploads/{filename}"
+    store = storage.get_storage()
+    try:
+        await run_in_threadpool(store.put, filename, safe_content, storage_mime)
+    except storage.StorageError as exc:
+        raise HTTPException(503, "Photo storage is temporarily unavailable") from exc
+    item.image_path = storage.image_path_for(filename)
     item.embedding = vector
     item.image_embedding_provider = provider_id
     item.image_metadata = metadata
@@ -261,13 +285,34 @@ async def upload_image(item_id: int, background_tasks: BackgroundTasks, image: U
     try:
         db.commit(); db.refresh(item)
     except Exception:
-        stored_path.unlink(missing_ok=True)
+        try:
+            store.delete(filename)
+        except storage.StorageError:
+            pass  # the orphaned object is unreferenced; the database error below is the one to report
         db.rollback()
         raise
     # OCR, colours and labels run after the response; a failure never affects this upload. Match
     # notifications wait for that analysis (done, failed or skipped) instead of firing now.
     background_tasks.add_task(vision_store.analyze_in_background, db, item.id, item.college_id, item.image_path)
     return item
+
+
+@app.get("/api/items/{item_id}/image-url", response_model=ItemImageUrlOut)
+def get_item_image_url(item_id: int, db: Session = Depends(get_db), user: User = Depends(verified_member)):
+    """A short-lived link to the report's photo, for verified members who may see the report (same college only).
+
+    `url` is absolute for s3 and relative to the API origin (/uploads/...) for local storage.
+    """
+    item = get_visible_item_for_user(db, item_id, user)
+    key = storage.key_from_image_path(item.image_path)
+    if not key:
+        raise HTTPException(404, "This report has no photo")
+    store = storage.get_storage()
+    try:
+        url = store.url(key)
+    except storage.StorageError as exc:
+        raise HTTPException(503, "Photo storage is temporarily unavailable") from exc
+    return {"url": url, "expires_in": settings.storage_signed_url_seconds if store.signed_links else None}
 
 
 @app.get("/api/items/{item_id}/image-analysis", response_model=ImageAnalysisOut)
