@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     # True: GET /uploads/<name> also works without sign-in (older clients; the name is the only secret).
     # False: only signed links from GET /api/items/{id}/image-url work, which is all the web app uses;
     # set LEGACY_UPLOAD_LINKS=false in production.
-    legacy_upload_links: bool = True
+    legacy_upload_links: bool = False
     cors_origins: str = "http://localhost:5173"
     ai_provider: Literal["offline", "mock", "clip"] = "offline"
     clip_model: str = "openai/clip-vit-base-patch32"

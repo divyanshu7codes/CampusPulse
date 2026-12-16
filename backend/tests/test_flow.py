@@ -612,6 +612,8 @@ def test_health_and_uploads_keep_their_existing_caching_headers():
     uploaded = client.post(f"/api/items/{report['id']}/image", headers=auth(owner_token),
                            files={"image": ("photo.png", _png("green"), "image/png")})
     assert uploaded.status_code == 200 and uploaded.headers["cache-control"] == "no-store"
-    photo = client.get(uploaded.json()["image_path"])
+    image_url = client.get(f"/api/items/{report['id']}/image-url", headers=auth(owner_token))
+    assert image_url.status_code == 200
+    photo = client.get(image_url.json()["url"])
     assert photo.status_code == 200 and photo.headers["content-type"] == "image/jpeg"
     assert "cache-control" not in photo.headers and "etag" in photo.headers  # StaticFiles behaviour unchanged

@@ -61,7 +61,7 @@ The API reads a `.env` file from its working directory and standard environment 
 | `S3_ENDPOINT_URL`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION` | Bucket settings for `STORAGE_BACKEND=s3`. R2 endpoint: `https://<account id>.r2.cloudflarestorage.com`, region `auto` | Empty; the API refuses to start with `s3` and no bucket or keys |
 | `S3_PUBLIC_BASE_URL` | Only for a deliberately public bucket/domain: photo links become `{base}/{name}` and never expire | Empty: bucket stays private behind signed links |
 | `STORAGE_SIGNED_URL_SECONDS` | Lifetime of signed photo links | `300` |
-| `LEGACY_UPLOAD_LINKS` | `true`: `/uploads/<name>` also opens without sign-in (older clients). `false`: only signed links from `GET /api/items/{id}/image-url` work, which is all the web app uses; set `false` in production | `true` |
+| `LEGACY_UPLOAD_LINKS` | `false`: `/uploads/<name>` requires a valid signed link from `GET /api/items/{id}/image-url`. Set `true` only temporarily for older clients that request stored paths directly | `false` |
 | `CORS_ORIGINS` | Allowed browser origins | `http://localhost:5173` |
 | `VITE_API_URL` | API origin embedded in frontend build | `http://localhost:8000` |
 | `AI_PROVIDER` | `offline`, compatibility alias `mock`, or `clip` | `offline` |

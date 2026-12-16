@@ -385,7 +385,9 @@ def test_ocr_or_analysis_failure_never_fails_the_upload(monkeypatch):
     with Session() as db:  # the photo and its vector are kept
         stored = db.get(Item, item["id"])
         assert stored.image_path == saved["image_path"] and stored.embedding is not None
-    assert client.get(saved["image_path"]).status_code == 200
+    image_url = client.get(f"/api/items/{item['id']}/image-url", headers=auth(owner))
+    assert image_url.status_code == 200
+    assert client.get(image_url.json()["url"]).status_code == 200
 
     def explode(*_args, **_kwargs):
         raise RuntimeError("unexpected")

@@ -316,6 +316,7 @@ def test_backend_is_chosen_by_configuration(monkeypatch):
 
 def test_local_is_the_default_and_needs_no_credentials():
     assert settings.storage_backend == "local" and not settings.s3_access_key_id and not settings.s3_secret_access_key
+    assert settings.legacy_upload_links is False
     assert isinstance(storage.get_storage(), LocalStorage)
 
 
@@ -399,16 +400,28 @@ def test_public_base_url_is_an_explicit_opt_in():
 
 # --- the API on local storage ----------------------------------------------------------------
 
-def test_local_photos_are_still_served_from_their_stored_path():
+def test_local_photos_require_signed_url_by_default():
     owner = member("Asha", "alpha")
     item = report(owner)
     image_path = upload(owner, item["id"]).json()["image_path"]
     assert Path(settings.upload_dir, name_of(image_path)).is_file()
-    photo = client.get(image_path)
+    assert client.get(image_path).status_code == 404
+
+    link = client.get(f"/api/items/{item['id']}/image-url", headers=auth(owner))
+    assert link.status_code == 200 and link.json()["expires_in"] == settings.storage_signed_url_seconds
+    photo = client.get(link.json()["url"])
     assert photo.status_code == 200 and photo.headers["content-type"] == "image/jpeg" and "etag" in photo.headers
-    assert client.get(image_path, headers={"If-None-Match": photo.headers["etag"]}).status_code == 304
-    assert client.head(image_path).status_code == 200
+    assert client.get(link.json()["url"], headers={"If-None-Match": photo.headers["etag"]}).status_code == 304
+    assert client.head(link.json()["url"]).status_code == 200
     assert client.get(f"/uploads/{KEY}").status_code == 404  # valid name, nothing stored
+
+
+def test_legacy_upload_links_are_an_explicit_compatibility_opt_in(monkeypatch):
+    owner = member("Asha", "alpha")
+    item = report(owner)
+    image_path = upload(owner, item["id"]).json()["image_path"]
+    monkeypatch.setattr(settings, "legacy_upload_links", True)
+    assert client.get(image_path).status_code == 200
 
 
 def test_without_legacy_links_local_photos_need_a_signed_link(monkeypatch):
